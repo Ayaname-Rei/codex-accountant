@@ -1,0 +1,272 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Linq;
+using System.Collections.Generic;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using Record=System.Collections.Generic.Dictionary<string,object>;
+
+namespace CodexUsageMonitor
+{
+    internal sealed class HistoryThread
+    {
+        internal string Id, Title, Project, Model, Parent, File, Error;
+        internal bool Archived, Child;
+        internal long Total, Created, Updated;
+        internal List<UsageAttempt> Rows = new List<UsageAttempt>();
+        internal List<UsageAttempt> Children = new List<UsageAttempt>();
+        internal long Measured, Priced;
+        internal decimal? Fee;
+        internal void Summarize()
+        {
+            Measured=Rows.Sum(r=>r.Total??0);
+            Priced=Rows.Where(r=>r.Price.HasValue).Sum(r=>r.Total??0);
+            Fee=Rows.Any(r=>r.Price.HasValue)?Rows.Sum(r=>r.Price):null;
+        }
+        internal string Coverage
+        {
+            get
+            {
+                if (!Fee.HasValue) return Rows.Any(r=>r.Reason=="缺少单价") ? "缺少单价" : Total>0 ? "仅有总量" : "暂无明细";
+                if (Total<=0) return "未核对";
+                if (Measured>Total) return "待核对";
+                if (Priced==Total && Error==null) return "完整";
+                return "部分 "+Math.Min(99.9,100.0*Priced/Total).ToString("0.#",CultureInfo.InvariantCulture)+"%";
+            }
+        }
+        internal string Date(long seconds)
+        {
+            return seconds>0 && seconds<4102444800L ? DateTimeOffset.FromUnixTimeSeconds(seconds).ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture) : "未知";
+        }
+    }
+
+    internal sealed partial class Ledger
+    {
+        [DllImport("winsqlite3.dll",CallingConvention=CallingConvention.Cdecl)]
+        private static extern int sqlite3_open_v2(byte[] path,out IntPtr handle,int flags,IntPtr vfs);
+        private Ledger() {}
+        private static string Field(IntPtr values,int i)
+        {
+            IntPtr p=Marshal.ReadIntPtr(values,i*IntPtr.Size);
+            return p==IntPtr.Zero ? "" : ReadUtf8(p);
+        }
+        private static long IntField(IntPtr values,int i)
+        {
+            long v; return long.TryParse(Field(values,i),out v) ? v : 0;
+        }
+        internal static List<HistoryThread> Catalog(string root)
+        {
+            var items=new List<HistoryThread>();
+            using(var index=new Ledger())
+            {
+                if(sqlite3_open_v2(Utf8(Path.Combine(root,"state_5.sqlite")),out index.database,1,IntPtr.Zero)!=0)
+                    throw new IOException("索引无法读取");
+                index.Execute("PRAGMA busy_timeout=1200;");
+                bool edges=false;
+                index.Execute("SELECT name FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges';",delegate {edges=true;return 0;});
+                index.Execute("SELECT t.id,t.tokens_used,t.created_at,t.updated_at,t.archived,t.cwd,t.model,NULL,t.source LIKE '%subagent%',"+
+                    (edges ? "(SELECT e.parent_thread_id FROM thread_spawn_edges e WHERE e.child_thread_id=t.id LIMIT 1)" : "NULL")+
+                    " FROM threads t ORDER BY updated_at DESC;",delegate(IntPtr unused,int count,IntPtr values,IntPtr columns){
+                        string id=ConversationFocus.NormalizeThreadId(Field(values,0));
+                        if(id==null) return 0;
+                        string project=Field(values,5).TrimEnd('\\','/');
+                        project=project.Substring(Math.Max(project.LastIndexOf('\\'),project.LastIndexOf('/'))+1);
+                        items.Add(new HistoryThread { Id=id,Title="对话 "+id.Substring(0,8),Total=IntField(values,1),Created=IntField(values,2),
+                            Updated=IntField(values,3),Archived=IntField(values,4)!=0,Project=project.Length==0?"未分组":project,Model=Field(values,6),
+                            File=Field(values,7),Child=IntField(values,8)!=0,Parent=ConversationFocus.NormalizeThreadId(Field(values,9)) });
+                        return 0;
+                    });
+            }
+            var byId=items.ToDictionary(t=>t.Id);
+            string names=Path.Combine(root,"session_index.jsonl");
+            if(File.Exists(names))
+            using(var input=new StreamReader(File.Open(names,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)))
+            {
+                string line;
+                while((line=input.ReadLine())!=null)
+                {
+                    if(line.Length>65536) continue;
+                    try {
+                        var row=Json.DeserializeObject(line) as Record;
+                        HistoryThread item;
+                        string label=DesktopConversationTitle.Normalize(Text(row,"thread_name"));
+                        if(label!=null && byId.TryGetValue(Text(row,"id")??"",out item)) item.Title=label;
+                    } catch(ArgumentException){} catch(InvalidOperationException){}
+                }
+            }
+            return items;
+        }
+
+        internal void InitHistory()
+        {
+            Execute("CREATE TABLE IF NOT EXISTS meter_cache(thread TEXT PRIMARY KEY, stamp TEXT, offset INTEGER, payload TEXT);");
+        }
+        internal Dictionary<string,MeterFile> RestoreMeters()
+        {
+            InitHistory();
+            var map=new Dictionary<string,MeterFile>();
+            Execute("SELECT thread,stamp,offset,payload FROM meter_cache;",delegate(IntPtr state,int count,IntPtr values,IntPtr names){
+                try
+                {
+                    var parsed=Json.DeserializeObject(Field(values,3)) as Record;
+                    var file=new MeterFile { Stamp=Field(values,1),Offset=IntField(values,2),Model=Text(parsed,"model"),Effort=Text(parsed,"effort"),
+                        Turn=Text(parsed,"turn"),Tier=Text(parsed,"tier"),Previous=Text(parsed,"prev"),Explicit=Number(parsed,"explicit")==1,Invalid=Number(parsed,"invalid")==1 };
+                    file.Data.AddRange(((object[])Get(parsed,"rows")).Cast<Record>());
+                    map[Field(values,0)]=file;
+                } catch(Exception) { /* Retry from the original meter on the next scan. */ }
+                return 0;
+            });
+            return map;
+        }
+        internal void SaveMeter(string id,MeterFile file)
+        {
+            string json=Json.Serialize(new { rows=file.Data,model=file.Model,turn=file.Turn,effort=file.Effort,tier=file.Tier,prev=file.Previous,
+                @explicit=file.Explicit?1:0,invalid=file.Invalid?1:0 });
+            Execute("INSERT OR REPLACE INTO meter_cache VALUES("+Sql(id)+","+Sql(file.Stamp)+","+file.Offset+","+Sql(json)+");");
+        }
+    }
+
+    // The file cursor advances only at a full newline. Content and tool events are never deserialized.
+    internal sealed class MeterFile
+    {
+        internal long Offset;
+        internal string Stamp, Model, Effort, Turn, Tier, Previous;
+        internal bool Explicit, Invalid;
+        internal List<Record> Data=new List<Record>();
+        private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
+        private static readonly Regex MeterEvent=new Regex(@"^\s*""type""\s*:\s*""(token_count|thread_settings_applied)""",RegexOptions.Compiled);
+        private static readonly Regex Context=new Regex(@"""(model|effort|turn_id|service_tier)""\s*:\s*""([A-Za-z0-9_.:-]{1,160})""",RegexOptions.Compiled);
+        private static readonly string[] Fields={"input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens","cache_write_input_tokens","total_tokens"};
+        private static readonly string[] Keys={"input","cached","output","reasoning","cacheWrite","total"};
+        private static string Code(Record row,string key)
+        {
+            var value=Ledger.Text(row,key);
+            return value!=null && Regex.IsMatch(value,@"^[A-Za-z0-9_.:-]{1,200}$") ? value : null;
+        }
+        private void Accept(string line,HistoryThread item,long position)
+        {
+            Match m=Header.Match(line);
+            if(!m.Success)return;
+            string kind=m.Groups[2].Value;
+            if(kind=="turn_context")
+            {
+                Effort=null; Turn=null;
+                var found=new HashSet<string>();
+                foreach(Match pair in Context.Matches(line))
+                {
+                    var key=pair.Groups[1].Value;
+                    if(!found.Add(key))continue;
+                    string v=pair.Groups[2].Value;
+                    if(key=="turn_id")Turn=v;
+                    if(key=="model")Model=v;
+                    if(key=="effort")Effort=v;
+                    if(key=="service_tier")Tier=v;
+                }
+                return;
+            }
+            if(kind=="event_msg" && !MeterEvent.IsMatch(line.Substring(m.Length,Math.Min(80,line.Length-m.Length)))) return;
+            var raw=Ledger.Json.DeserializeObject(line) as Record;
+            var record=Ledger.Get(raw,"payload") as Record;
+            if(record==null)return;
+            if(Ledger.Text(record,"type")=="thread_settings_applied")
+            {
+                var settings=Ledger.Get(record,"settings") as Record;
+                Tier=Code(record,"service_tier")??Code(settings,"service_tier");
+                return;
+            }
+            DateTimeOffset when;
+            if(!DateTimeOffset.TryParse(m.Groups[1].Value,CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out when))return;
+            bool exact=kind=="token_usage_record";
+            var info=Ledger.Get(record,"info") as Record;
+            var usage=exact?Ledger.Get(record,"usage") as Record:Ledger.Get(info,"last_token_usage") as Record;
+            if(usage==null || (!exact && Explicit))return;
+            if(exact && Code(record,"thread_id")!=null && Code(record,"thread_id")!=item.Id)return;
+            long? input=Ledger.Number(usage,"input_tokens"),output=Ledger.Number(usage,"output_tokens");
+            if(input==null || output==null || input+output<=0)return;
+            if(!exact)
+            {
+                var cumulative=Ledger.Get(info,"total_token_usage") as Record;
+                var marker=string.Join("/",Fields.Select(k=>Ledger.Number(usage,k)+"."+Ledger.Number(cumulative,k)));
+                if(marker==Previous)return;
+                Previous=marker;
+            }
+            else if(!Explicit){ Data.Clear(); Explicit=true; }
+            string response=Code(record,"response_id");
+            string turn=Code(record,"turn_id")??Turn;
+            var row=new Record {
+                {"origin",exact?"历史响应":"历史快照"},{"thread",item.Id},{"turn",turn},{"response",response},
+                {"session",Code(record,"session_id")},{"root",Code(record,"root_turn_id")},{"request",response??("offset-"+position)},
+                {"model",Code(record,"model")??Model??(string.IsNullOrEmpty(item.Model)?null:item.Model)},
+                {"effort",Code(record,"reasoning_effort")??Effort},{"tier",Code(record,"service_tier")??Tier},
+                {"utc",when.UtcDateTime.ToString("o")},{"status","completed"}
+            };
+            if(item.Child)row["agent"]="child";
+            for(int i=0;i<Fields.Length;i++)
+            {
+                var number=Ledger.Number(usage,Fields[i]);
+                if(number<0 || number>100000000000L){Invalid=true;return;}
+                if(number.HasValue)row[Keys[i]]=number.Value;
+            }
+            Data.Add(row);
+        }
+
+        internal void Append(string path,HistoryThread item,long end,string decoder)
+        {
+            if(path.EndsWith(".zst"))
+            {
+                if(decoder==null)throw new NotSupportedException();
+                using(var proc=new Process {StartInfo=new ProcessStartInfo(decoder,"-qdc -- \""+path+"\"") {
+                    CreateNoWindow=true,UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,
+                    WorkingDirectory=Path.GetDirectoryName(decoder) }})
+                {
+                    proc.Start();
+                    proc.BeginErrorReadLine();
+                    try
+                    {
+                        ReadMeter(proc.StandardOutput.BaseStream,item,long.MaxValue);
+                        if(!proc.WaitForExit(3000) || proc.ExitCode!=0)throw new IOException("Archive incomplete");
+                    }
+                    finally{if(!proc.HasExited)proc.Kill();}
+                }
+            }
+            else using(var input=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            {
+                input.Position=Offset;
+                ReadMeter(input,item,end);
+            }
+        }
+        private void ReadMeter(Stream input,HistoryThread item,long end)
+        {
+                var block=new byte[65536];
+                var prefix=new byte[65536];
+                int length=0;long n=Offset;
+                while(n<end)
+                {
+                    int read=input.Read(block,0,(int)Math.Min(block.Length,end-n));
+                    if(read==0)break;
+                    int start=0;
+                    while(start<read)
+                    {
+                        int newline=Array.IndexOf(block,(byte)10,start,read-start);
+                        int amount=(newline<0?read:newline)-start;
+                        int copy=Math.Min(amount,prefix.Length-length);
+                        Buffer.BlockCopy(block,start,prefix,length,copy);
+                        length+=copy;
+                        if(newline<0)break;
+                        try
+                        {
+                            string head=Encoding.UTF8.GetString(prefix,0,Math.Min(length,256));
+                            if(Header.IsMatch(head)) Accept(Encoding.UTF8.GetString(prefix,0,length),item,Offset);
+                        }
+                        catch(ArgumentException){Invalid=true;}
+                        catch(InvalidOperationException){Invalid=true;}
+                        length=0; Offset=n+newline+1;start=newline+1;
+                    }
+                    n+=read;
+                }
+        }
+    }
+}
