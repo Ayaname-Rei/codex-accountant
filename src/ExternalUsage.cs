@@ -54,7 +54,7 @@ namespace CodexUsageMonitor
                 }
                 used.Add(keyId,signature);
                 entry.Price=prices.Cost(entry);
-                if(!result.ContainsKey(id))result[id]=new HistoryThread{Id=id,Title=source+" · "+Ledger.Text(row,"task"),Project=source};
+                if(!result.ContainsKey(id))result[id]=new HistoryThread{Id=id,Title=source+" · "+Ledger.Text(row,"task"),Project=source,ProjectKey="external-"+source};
                 result[id].Rows.Add(entry);
             }
             foreach(var b in result.Values)
@@ -84,6 +84,7 @@ namespace CodexUsageMonitor
                     imported=parsed;
                     settingsNotice="外部用量已载入。缺少价格的模型请在模型价格中补齐。";
                     Reconcile();
+                    settingsNotice+=QuietBudgets();
                 }
                 catch(Exception){settingsNotice="未能导入，请检查文件、时间、用量字段和重复请求 ID。";}
                 Refresh();

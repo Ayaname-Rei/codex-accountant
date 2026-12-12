@@ -2,7 +2,7 @@
 
 [English](README.en.md) · [已发布版本](https://github.com/Ayaname-Rei/codex-accountant/releases) · [版本记录](CHANGELOG.md) · [MIT 许可](LICENSE)
 
-**0.6.0** 新增成本诊断、上下文估算、多级任务树和预算提醒。全局总览可以切换周报、月报和年度热力图，顶栏可切换为独立窗口。
+**0.7.0** 新增 5 小时与每周额度的 API 等值估算、全局账单核对、补价影响预览和项目独立月预算。
 
 切换 Codex 对话时，标题栏上的小胶囊会显示这条对话的 Token、API 估值和请求次数。想知道哪一轮最贵，可以点开胶囊逐次查看，也可以翻阅其他对话的历史账单。
 
@@ -16,14 +16,14 @@
 
 准备 Windows x64、Windows 应用包版 Codex 桌面客户端、.NET Framework 4.8 和 PowerShell 7。若要导入压缩历史，请先安装可信来源的 Zstandard，确保 PowerShell 能找到 `zstd.exe`。
 
-1. 可运行 `./Package.ps1` 在 `dist/` 生成 `CodexUsageMonitor-0.6.0-windows-x64.zip` 和 `.sha256`，也可在 [Releases](https://github.com/Ayaname-Rei/codex-accountant/releases) 获取已发布的版本。带有 “Source code” 的压缩包供开发者编译。
+1. 可运行 `./Package.ps1` 在 `dist/` 生成 `CodexUsageMonitor-0.7.0-windows-x64.zip` 和 `.sha256`，也可在 [Releases](https://github.com/Ayaname-Rei/codex-accountant/releases) 获取已发布的版本。带有 “Source code” 的压缩包供开发者编译。
 2. 发行包未签名。用下方命令计算 ZIP 的 SHA-256，与校验文件比对，解压后审阅[安装脚本](packaging/Install.ps1)。
 
    ```powershell
-   Get-FileHash .\CodexUsageMonitor-0.6.0-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\CodexUsageMonitor-0.7.0-windows-x64.zip -Algorithm SHA256
    ```
 
-3. 在解压目录打开 PowerShell 7。首次安装运行下方命令。已有 0.2.0、0.3.0、0.4.0 或 0.5.0 的用户请使用 `./Install.ps1 -CompanionOnly -Start` 保留原钩子。
+3. 在解压目录打开 PowerShell 7。首次安装运行下方命令。已有 0.2.0、0.3.0、0.4.0、0.5.0 或 0.6.0 的用户请使用 `./Install.ps1 -CompanionOnly -Start` 保留原钩子。
 
    ```powershell
    ./Install.ps1 -Start
@@ -65,10 +65,27 @@
 ![对话总览](docs/images/panel-2.png)
 ![按模型与时间分析费用](docs/images/panel-3.png)
 ![逐请求查看输入、缓存和输出的分项费用](docs/images/panel-4.png)
-![额度中心](docs/images/panel-6.png)
 ![设置胶囊并检查同步状态](docs/images/panel-7.png)
 
 </details>
+
+## 额度还相当于多少 API 费用
+
+进入「额度中心」点击「刷新额度」。每个有效窗口会显示等值上限、剩余金额、采样起点和参与计算的本机费用，支持 USD 或按手动汇率换算 CNY。
+
+![每周和 5 小时额度的 API 等值估算示例](docs/images/panel-6.png)
+
+例如，5 小时窗口已用 25%，同期本机请求按历史规则估值 5 美元，推算整个窗口约值 20 美元，剩余约 15 美元。周额度独立换算，同一笔请求可能占用两个窗口，**两者不可相加**。这些数字只适用于类似的模型组合，其他设备和账户混用可能影响结果，不能兑换或用于结算。
+
+## 账单核对和补价
+
+1. 在「全局总览」选定项目、日期，点「账单核对」。疑似重复单列，缺价与缺用量分开统计。
+2. 点「补价」进入模型价格，核实预填日期，输入单价或映射。点「预览影响」对比当前范围、全部历史和各项目本月预算。
+3. 确认保存后可撤销最近一次改价。前往「控制中心 → 预算与提醒」可单独调整各项目的月预算。
+
+![筛选范围内的缺价请求和同步诊断](docs/images/bill-review.png)
+
+![补价影响预览](docs/images/price-preview.png)
 
 ## 如何理解金额
 
@@ -104,6 +121,6 @@ cd codex-accountant
 ./Build.ps1 -Test
 ```
 
-构建产物位于 `build-0.6.0/`。运行 `./Package.ps1` 可生成 ZIP 和校验文件。欢迎阅读[贡献指南](CONTRIBUTING.md)或提交[问题反馈](https://github.com/Ayaname-Rei/codex-accountant/issues)。
+构建产物位于 `build-0.7.0/`。运行 `./Package.ps1` 可生成 ZIP 和校验文件。欢迎阅读[贡献指南](CONTRIBUTING.md)或提交[问题反馈](https://github.com/Ayaname-Rei/codex-accountant/issues)。
 
 本项目使用 [MIT 许可](LICENSE)。价格表基于 Token Counter 1.11.0，保留 [Jack H 的原始 MIT 许可](packaging/PRICE-TABLE-LICENSE.txt)。

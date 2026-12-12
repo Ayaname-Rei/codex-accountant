@@ -92,7 +92,7 @@ namespace CodexUsageMonitor
             var row=bill.Rows.Single();
             var rule=new RateRule{Model=row.Model,From="2026-01-02",Input=1,Read=.1m,Write=2,Output=5,Factor=2};
             var path=Path.Combine(home,"custom-prices.json");
-            WriteSafe(path,Ledger.Json.Serialize(new[]{rule}));
+            File.WriteAllText(path,Ledger.Json.Serialize(new[]{rule}));
             var p=new Prices(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"prices.json"),home);
             Expect(p.Warning==null && p.Rules.Count==1 && p.Cost(row)==.0268m,"dated price before");
             rule.From="2026-01-01";p.Use(new List<RateRule>{rule});
@@ -307,8 +307,15 @@ namespace CodexUsageMonitor
 
         internal static void TestBills()
         {
-            var root = Path.GetFullPath(Path.Combine("qa-06", "bills", Guid.NewGuid().ToString("N")));
+            var root = Path.GetFullPath(Path.Combine("qa-07", "bills", Guid.NewGuid().ToString("N")));
             const string a = DemoThread, b = "00000000-0000-4000-8000-000000000002";
+            var review=new Monitor(Path.Combine(root,"review"),false);
+            using(review.ledger)
+            {
+                review.CheckReview();
+                review.CheckProjectLimits();
+                review.CheckQuotaValues();
+            }
             Fixture(root, a, b);
             var m = new Monitor(root, false);
             using (m.ledger)

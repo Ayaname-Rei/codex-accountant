@@ -149,7 +149,7 @@ namespace CodexUsageMonitor
                 amounts.Children.Add(Metric("输出",Money(r.OutputPrice),Violet,15));
                 info.Children.Add(amounts);
             }
-            else info.Children.Add(Note(r.Total==null?"请求未返回可计价的 Token 明细。":"请核对模型价格及输入、输出和缓存字段。",Warm));
+            else if(!r.Uncertain)info.Children.Add(Note(r.Post==null?"请求尚无结束记录。":r.Reason+"   ·   "+r.Issue,Warm));
             info.Children.Add(Truncated("轮次 "+(r.Turn??"未知")+"     ·     尝试 "+(Ledger.Number(r.Post??r.Pre,"attempt").HasValue?Num(Ledger.Number(r.Post??r.Pre,"attempt")):"未知")+"     ·     "+r.Model,11,Muted));
             if(drill!=null)
             {

@@ -41,8 +41,13 @@ namespace CodexUsageMonitor
         {
             var v=View();
             var b=SelectedBook;
-            v.Children.Add(Pair(Truncated(b==null?"等待选择对话":b.Title,15,Ink),
+            v.Children.Add(Pair(Truncated(insight==3 && reviewGlobal?"全局账单核对":b==null?"等待选择对话":b.Title,15,Ink),
                 Segments(new[]{"消耗分析","任务树","性能时间线","账单核对"},insight,Inspect)));
+            if(insight==3)
+            {
+                v.Children.Add(Pair(Text("核对范围",13,Muted),Segments(new[]{"当前对话","筛选范围"},reviewGlobal?1:0,i=>{reviewGlobal=i==1;reviewPage=0;Refresh();}),10));
+                if(reviewGlobal){RangeAudit(v);return v;}
+            }
             if(b==null)
             {
                 v.Children.Add(Block(Pair(Note(EmptyHint(),Muted),Link("选择历史对话",()=>tabs.SelectedIndex=4))));
@@ -122,9 +127,10 @@ namespace CodexUsageMonitor
             var amounts=Amounts(b);
             for(int i=0;i<budgets.Length;i++)
             {
-                if(budgets[i]<=0)continue;
-                var tint=Level(amounts[i],budgets[i])>=80?Warm:Mint;
-                body.Children.Add(Pair(Text(BudgetNames[i],13,Ink),Text(Cost(amounts[i])+" / "+Money(budgets[i])+"    "+Percent((double?)(100*amounts[i]/budgets[i])),13,tint),6));
+                var limit=i==5?LimitFor(ProjectId(b)):budgets[i];
+                if(limit<=0)continue;
+                var tint=Level(amounts[i],limit)>=80?Warm:Mint;
+                body.Children.Add(Pair(Text(i==5?"本项目 / 月":BudgetNames[i],13,Ink),Text(Cost(amounts[i])+" / "+Money(limit)+"    "+Percent((double?)(100*amounts[i]/limit)),13,tint),6));
             }
             body.Children.Add(Note("按已计价部分统计。全局日期预算包含所有项目，项目预算按当前项目统计。只提醒，不中断任务。",Muted));
             return Block(body);
@@ -225,7 +231,7 @@ namespace CodexUsageMonitor
             var retry=Link(syncing?"同步中…":"重新解析本对话",()=>Synchronize(true,b.Id));retry.IsEnabled=!syncing&&!demo&&!imported.ContainsKey(b.Id);
             actions.Children.Add(retry);
             actions.Children.Add(Link("查看任务异常",()=>Details(7)));
-            actions.Children.Add(Link("补充价格",()=>{priceModel=b.Rows.Where(r=>r.Reason=="缺少单价").Select(r=>r.Model).FirstOrDefault();Configure(2);}));
+            if(b.Rows.Any(r=>r.Reason=="缺少单价"))actions.Children.Add(Link("补充价格",()=>FillRate(b.Rows.Where(r=>r.Reason=="缺少单价"),b.Id)));
             body.Children.Add(Pair(Note(syncLabel,Muted),actions,12));
             v.Children.Add(Block(body));
             var errors=Section("全局同步诊断");

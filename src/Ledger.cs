@@ -192,7 +192,8 @@ namespace CodexUsageMonitor
         internal string Origin { get { return Ledger.Text(Post ?? Pre,"origin") ?? "实时钩子"; } }
         internal string Effort { get { return Ledger.Text(Post ?? Pre,"effort") ?? "未知"; } }
         internal string Reason = "缺少用量";
-        internal string Basis;
+        internal string Basis, Problem;
+        internal string Issue { get { return Uncertain?"疑似重复":Price.HasValue?null:Problem??Reason; } }
         internal string Band = "";
         internal string PriceLabel { get { return Price.HasValue ? "$"+Price.Value.ToString("0.0000##",CultureInfo.InvariantCulture) : Running ? "进行中" : Reason; } }
         internal string Project { get { return Ledger.Text(Post ?? Pre, "project") ?? "未知项目"; } }
@@ -285,7 +286,10 @@ namespace CodexUsageMonitor
             {
                 inputRate*=rule.Factor;outputRate*=rule.Factor;cachedRate*=rule.Factor;writeRate*=rule.Factor;
             }
-            if (inputRate == null || outputRate == null || (item.Cached > 0 && cachedRate == null) || (write > 0 && writeRate == null)) return null;
+            item.Problem=rates==null && !flat?"模型未收录":band==null?"缺少档位价格":
+                inputRate==null?"缺普通输入价":outputRate==null?"缺输出价":
+                item.Cached>0 && cachedRate==null?"缺缓存读取价":write>0 && writeRate==null?"缺缓存写入价":null;
+            if(item.Problem!=null)return null;
             item.InputPrice=(item.Input.Value-item.Cached.Value-write)*inputRate.Value/1000000m;
             item.CachedPrice=item.Cached.Value*(cachedRate??0)/1000000m;
             item.OutputPrice=item.Output.Value*outputRate.Value/1000000m;

@@ -134,6 +134,7 @@ namespace CodexUsageMonitor
                             (mins>=remaining?"预计可用至重置":"预计 "+Interval(mins)+" 后耗尽");
                     }
                     body.Children.Add(Pair(Text(reset,12,Muted),Text(valid?forecast:"预测已暂停",12,color),6));
+                    AddWindowValue(body,w,now);
                     var card=Card(body);card.Margin=new Thickness(0,6,0,4);v.Children.Add(card);
                 }
                 else v.Children.Add(body);
@@ -149,8 +150,9 @@ namespace CodexUsageMonitor
             options.Children.Add(Toggle("低额度桌面提醒",notifyQuota,b=>notifyQuota=b));
             v.Children.Add(Pair(options,Text("剩余阈值   "+string.Join(" / ",limits)+" %",12,Muted)));
             v.Children.Add(QuotaView(false));
-            v.Children.Add(Note("预测依据最近一小时内同一账户、同一重置周期的额度变化。至少需要 3 个样本、跨度 10 分钟且用量上升。账户无法确认时暂停预测。",Muted));
-            v.Children.Add(Note("提醒在刷新时检查。可在控制中心调整阈值。额度与 API 估值独立统计。",Muted));
+            v.Children.Add(Note("API 等值按本机同期 Codex 估值 ÷ 已用比例推算，两个窗口共享请求，金额不可相加。假设本机同一账户、模型组合稳定。其他设备、切换账户或缺失历史会影响结果。仅供参考，不能兑换或用于结算。",Muted));
+            v.Children.Add(Note("耗尽预测依据最近一小时内同一账户、同一重置周期的额度变化。至少需要 3 个样本、跨度 10 分钟且用量上升。账户无法确认时暂停预测。",Muted));
+            v.Children.Add(Note("提醒在刷新时检查。可在控制中心调整阈值。",Muted));
             return v;
         }
     }

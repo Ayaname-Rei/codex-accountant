@@ -17,7 +17,7 @@ namespace CodexUsageMonitor
             {
                 case 0:return (double?)Estimate(rows);
                 case 1:return Sum(rows,r=>r.Total);
-                case 2:return rows.Count;
+                case 2:return rows.Count(r=>!r.Uncertain);
                 case 3:return rows.Select(r=>r.Time.ToUnixTimeSeconds()/60).Distinct().Count();
                 default:return rows.Any(r=>r.Price.HasValue)?(double?)rows.Sum(r=>r.NetSaved):null;
             }
@@ -94,7 +94,9 @@ namespace CodexUsageMonitor
             line("API 估值",Cost(currentFee),Cost(previousFee),change((double?)currentFee,(double?)previousFee),false);
             var aTokens=Sum(now,x=>x.Total);var bTokens=Sum(then,x=>x.Total);
             line("Token",Num(aTokens),Num(bTokens),change(aTokens,bTokens),false);
-            line("请求数",Num(now.Count),Num(then.Count),change(now.Count,then.Count),false);
+            var audit=new CoverageStats(now);var previousAudit=new CoverageStats(then);
+            line("请求数",Num(audit.Count),Num(previousAudit.Count),change(audit.Count,previousAudit.Count),false);
+            line("请求计价率",audit.Ratio,previousAudit.Ratio,"—",false);
             var cache=Cache(now);var old=Cache(then);
             line("缓存命中率",Percent(cache),Percent(old),cache.HasValue && old.HasValue?(cache.Value-old.Value).ToString("+0.#;-0.#;0",Format)+" 个百分点":"—",false);
             line("每次已计价均值",Cost(average(now)),Cost(average(then)),change((double?)average(now),(double?)average(then)),false);

@@ -70,7 +70,7 @@ namespace CodexUsageMonitor
             var entries=budgets.Select(x=>Entry(x.ToString(Format),144)).ToArray();
             for(int i=0;i<entries.Length;i++)items.Children.Add(Field(BudgetNames[i],entries[i]));
             options.Children.Add(items);
-            options.Children.Add(Note("预算单位为 USD，0 关闭。单个项目预算对每个项目分别生效。按已计价部分在 50%、80%、100% 提醒。",Muted));
+            options.Children.Add(Note("预算单位为 USD，0 关闭。项目可单独覆盖默认值。按已计价部分在 50%、80%、100% 提醒。",Muted));
             var high=Entry(highFee.ToString(Format),120);var low=Entry(lowCache.ToString(Format),120);var min=Entry(minInput.ToString(Format),120);
             var thresholds=new UniformGrid{Columns=3};
             thresholds.Children.Add(Field("单次高费用 ≥ USD",high));
@@ -89,26 +89,18 @@ namespace CodexUsageMonitor
                 highFee=cost;lowCache=percent;minInput=input;budgets=limitsUsd;settingsNotice="预算与规则已保存";SaveOptions();
             },true),8));
             v.Children.Add(Block(options));
+            ProjectSettings(v);
             var reminders=new StackPanel();
             reminders.Children.Add(Toggle("费用预算桌面提醒",notifyBudget,b=>notifyBudget=b));
             reminders.Children.Add(Toggle("上下文桌面提醒  ·  80% / 90% / 95%",notifyContext,b=>notifyContext=b));
-            reminders.Children.Add(Note("仅在本机提醒，不阻断任务。重启后重新检查。",Muted));
+            reminders.Children.Add(Note("仅在本机提醒，不阻断任务。项目预算包含后台项目，重启后保留本月提醒记录。",Muted));
             v.Children.Add(Block(reminders));
         }
-        private static void WriteSafe(string path,string data)
-        {
-            File.WriteAllText(path+".pending",data);
-            if(File.Exists(path))File.Replace(path+".pending",path,path+"."+Guid.NewGuid().ToString("N")+".bak");
-            else File.Move(path+".pending",path);
-        }
-        private void ApplyPrices(List<RateRule> rows,bool current,bool persist)
+        private void ApplyPrices(List<RateRule> rows,bool current,bool persist,bool undo=false)
         {
             if(syncing){settingsNotice="历史同步中，稍后再试。";Refresh();return;}
-            if(persist)
-            {
-                var path=Path.Combine(home,"custom-prices.json");
-                WriteSafe(path,Ledger.Json.Serialize(rows));
-            }
+            if(persist)CommitRules(rows,undo);
+            ClearDraft();
             prices.Use(rows);
             prices.Current=current;
             if(sync!=null)sync.Reprice();
@@ -121,25 +113,29 @@ namespace CodexUsageMonitor
             }
             Reconcile();
             settingsNotice=current?"正在按当前价格试算，返回历史价即可还原。":"已按生效时间更新估值。";
+            if(persist)settingsNotice=(undo?"已撤销本次改价。":settingsNotice)+QuietBudgets();
             Refresh();
         }
         private void Pricing(StackPanel v)
         {
+            if(preview!=null || previewJob!=null){PreviewPanel(v);return;}
+            if(fromAudit)v.Children.Add(Pair(Note("已按最早缺价日期预填，保存前请核实价格与生效日。",Accent),
+                Link("返回核对",()=>{ClearDraft();Inspect(3);})));
             var body=new StackPanel();
             body.Children.Add(Pair(Truncated(prices.Label,13,Mint),
                 Segments(new[]{"历史价","当前价试算"},prices.Current?1:0,i=>ApplyPrices(prices.Rules,i==1,false))));
             body.Children.Add(Note("首次启用前的记录使用首份参考快照。试算影响展示及导出，不覆盖台账。自定义规则按 UTC+08 自指定日零点起生效。",Muted));
             var model=Entry(priceModel??"",182);model.MaxLength=120;
-            var date=Entry(DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd",Format),120);
-            var alias=Entry("",178);alias.MaxLength=120;
-            var factor=Entry("1",88);
+            var date=Entry(priceDate??DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd",Format),120);
+            var alias=Entry(priceAlias??"",178);alias.MaxLength=120;
+            var factor=Entry(priceFactor??"1",88);
             var row=new UniformGrid{Columns=4};
             row.Children.Add(Field("模型 ID",model));row.Children.Add(Field("生效日期",date));row.Children.Add(Field("映射内置模型（可选）",alias));row.Children.Add(Field("价格倍率",factor));body.Children.Add(row);
             var fields=new UniformGrid{Columns=4};
             var boxes=new List<TextBox>();
             foreach(var title in new[]{"普通输入","缓存读取","缓存写入","输出"})
             {
-                var box=Entry("",130);
+                var box=Entry(priceBoxes[boxes.Count]??"",130);
                 boxes.Add(box);fields.Children.Add(Field(title,box));
             }
             body.Children.Add(fields);
@@ -149,7 +145,12 @@ namespace CodexUsageMonitor
             model.TextChanged+=(s,e)=>describe();alias.TextChanged+=(s,e)=>describe();
             if(model.Text.Length>0)describe();
             body.Children.Add(reference);
-            var status=Note("同模型同日仅保留一条规则，更改前自动备份。",Muted);
+            foreach(var entry in boxes.Concat(new[]{model,date,alias,factor}))
+                entry.TextChanged+=(s,e)=>{
+                    priceModel=model.Text;priceDate=date.Text;priceAlias=alias.Text;priceFactor=factor.Text;
+                    priceBoxes=boxes.Select(x=>x.Text).ToArray();
+                };
+            var status=Note("仅在预览确认后写入，自动备份旧规则。",Muted);
             Action<bool> save=reset=>{
                 decimal mult;decimal[] rates=new decimal[4];
                 string name=model.Text.Trim(),target=alias.Text.Trim();
@@ -160,16 +161,22 @@ namespace CodexUsageMonitor
                 if(!rule.Valid()){status.Text="检查模型 ID 与 yyyy-MM-dd 日期。";status.Foreground=Warm;return;}
                 var next=prices.Rules.Where(x=>x.Model!=name||x.From!=rule.From).Concat(new[]{rule}).ToList();
                 if(next.Count>2000){status.Text="已达到 2000 条规则上限。";return;}
-                try{priceModel=name;ApplyPrices(next,false,true);}
-                catch(Exception){status.Text="保存失败，请检查本地目录权限。";status.Foreground=Warm;}
+                var prior=prices.Rules.FirstOrDefault(x=>x.Model==name && x.From==rule.From);
+                var until=next.Where(x=>x.Model==name && string.CompareOrdinal(x.From,rule.From)>0)
+                    .OrderBy(x=>x.From,StringComparer.Ordinal).FirstOrDefault();
+                StartPreview(next,name+"   ·   "+rule.From+" 起"+(until==null?"":" 至 "+until.From+" 前")+
+                    "（UTC+08）   ·   "+DescribeRule(prior)+"  →  "+DescribeRule(rule)+
+                    (!reset && target.Length==0?"   ·   统一价覆盖所有档位":""),false);
             };
             var bar=Horizontal();
             bar.Children.Add(MenuChoice("选择模型",prices.Names.Union(all.Select(x=>x.Model)),x=>model.Text=x));
             bar.Children.Add(MenuChoice("选择映射",prices.Names,x=>alias.Text=x));
-            bar.Children.Add(Link("恢复内置价",()=>save(true)));
-            bar.Children.Add(Link("保存规则",()=>save(false),true));
+            bar.Children.Add(Link("预览内置价",()=>save(true)));
+            bar.Children.Add(Link("预览影响",()=>save(false),true));
             body.Children.Add(Pair(status,bar,6));
             v.Children.Add(Block(body));
+            if(undoRules!=null)v.Children.Add(Pair(Note("上一次保存前的规则已备份，可预览撤销。",Muted),
+                Link("撤销本次改价",()=>StartPreview(undoRules,"将恢复上次保存前的 "+undoRules.Count+" 条规则",true)),8));
             var rules=Section("已保存的规则   /   "+prices.Rules.Count+" 条");
             foreach(var r in prices.Rules.AsEnumerable().Reverse().Take(20))
             {
@@ -239,10 +246,10 @@ namespace CodexUsageMonitor
                                 {
                                     var rules=Prices.ReadRules(path);
                                     if(rules.Any(x=>!x.BuiltIn && !string.IsNullOrEmpty(x.Alias) && !prices.Names.Contains(x.Alias)))throw new InvalidDataException();
-                                    ApplyPrices(rules,false,true);
+                                    PreviewImport(rules);
                                     return;
                                 }
-                                if(new FileInfo(path).Length>16384)throw new InvalidDataException();
+                                if(new FileInfo(path).Length>1048576)throw new InvalidDataException();
                                 var lines=File.ReadAllLines(path);
                                 if(!lines.Any(l=>l.StartsWith("slots=")) || !lines.Any(l=>l.StartsWith("budgets=")))throw new InvalidDataException();
                                 ReadOptions(lines);
@@ -259,7 +266,7 @@ namespace CodexUsageMonitor
             catch(IOException){section.Children.Add(Note("备份目录不可用",Warm));}
             catch(UnauthorizedAccessException){section.Children.Add(Note("无权读取备份目录",Warm));}
             section.Children.Add(actions);
-            section.Children.Add(Note("将规则 JSON 放入此目录后重新进入本页即可导入。导入会替换现行规则并备份旧文件。",Muted));
+            section.Children.Add(Note("将规则 JSON 放入此目录后重新进入本页即可导入。预览并确认后会替换现行规则并备份旧文件。",Muted));
             v.Children.Add(Block(section));
             ImportSection(v);
         }

@@ -150,7 +150,7 @@ namespace CodexUsageMonitor
                     actions.Children.Add(Link("绑定此对话",()=>Bind(book.Id)));
                 if(bound!=null)actions.Children.Add(Link("解除绑定",()=>Bind(null)));
                 actions.Children.Add(Link("任务树",()=>Inspect(1)));
-                actions.Children.Add(Link("核对",()=>Inspect(3)));
+                actions.Children.Add(Link("核对",()=>{reviewGlobal=false;Inspect(3);}));
                 actions.Children.Add(Link("消耗分析",()=>Inspect(0),true));
                 view.Children.Add(Pair(Truncated("近 5 分钟  "+Speed(live)+"     ·     上下文约 "+Percent(sample==null?null:sample.Percent)+
                     (budgets[2]>0?"     ·     日预算 "+Percent((double?)(todayFee*100/budgets[2])):""),13,sample!=null && sample.Level>0?Warm:Accent),actions,8));
@@ -405,8 +405,8 @@ namespace CodexUsageMonitor
             if(!byTurn)options.Children.Add(MenuChoice(Orders[callOrder],Orders,s=>{callOrder=Array.IndexOf(Orders,s);callsPage=0;Refresh();}));
             if(drill!=null)
             {
-                var exit=Action("退出全局明细",true);
-                exit.Click+=(s,e)=>{drill=null;callsPage=anomaly=0;Refresh();};
+                var exit=Action(reviewDrill?"返回核对":"退出全局明细",true);
+                exit.Click+=(s,e)=>{drill=null;callsPage=anomaly=0;if(reviewDrill){reviewDrill=false;Inspect(3);}else Refresh();};
                 options.Children.Add(exit);
             }
             var head=new StackPanel();

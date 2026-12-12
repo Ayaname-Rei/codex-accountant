@@ -29,6 +29,7 @@ namespace CodexUsageMonitor
         private void ResetTotals()
         {
             // Each thread contributes its own rows once. Never flatten its descendants again here.
+            revision++;
             all=books.Values.SelectMany(b=>b.Rows).Where(r=>r.Post!=null).ToList();
             totalsDate=Today;
             ComputeBudgets();
@@ -69,8 +70,9 @@ namespace CodexUsageMonitor
             DateTime start,end;Bounds(out start,out end);
             return (range==6?"全部历史":start.ToString("yyyy-MM-dd",Format)+" 至 "+end.AddDays(-1).ToString("yyyy-MM-dd",Format))+"  ·  "+Zone;
         }
-        private void Drill(string title,Func<UsageAttempt,bool> filter,int alert)
+        private void Drill(string title,Func<UsageAttempt,bool> filter,int alert,bool review=false)
         {
+            reviewDrill=review;
             drill=title;drillFilter=filter;callsPage=0;anomaly=alert;agent="全部";callOrder=0;
             selectedCall=openTurn=null;byTurn=false;
             tabs.SelectedIndex=3;
@@ -132,8 +134,9 @@ namespace CodexUsageMonitor
             var grid=new UniformGrid{Columns=4};
             var known=rows.Where(r=>r.Price.HasValue).ToList();
             var fees=Estimate(known);
-            foreach(var metric in new[]{Metric("API 估值  ·  "+(cny?"CNY":"USD"),Cost(fees),Mint,24),Metric("累计 Token",Num(Sum(rows,r=>r.Total)),Ink,23),
-                Metric(rows.Any(r=>r.Uncertain)?"明细（含待核对）":"已结束请求",Num(rows.Count),Accent,23),Metric("缓存净节省",Cost(known.Count==0?(decimal?)null:known.Sum(r=>r.NetSaved)),Violet,22)})
+            var audit=new CoverageStats(rows);
+            foreach(var metric in new[]{Metric(audit.Label+"  ·  "+(cny?"CNY":"USD"),Cost(fees),Mint,24),Metric("累计 Token",Num(Sum(rows,r=>r.Total)),Ink,23),
+                Metric("已结束请求",Num(audit.Count),Accent,23),Metric("缓存净节省",Cost(known.Count==0?(decimal?)null:known.Sum(r=>r.NetSaved)),Violet,22)})
                 grid.Children.Add(SelectLine(metric,false,()=>Drill(Ranges[range],r=>true,0)));
             top.Children.Add(grid);
             var shortcuts=new UniformGrid{Columns=3,Margin=new Thickness(0,12,0,0)};
@@ -150,10 +153,14 @@ namespace CodexUsageMonitor
             top.Children.Add(shortcuts);
             var alerts=Action("异常 "+rows.Count(r=>IsAlert(r,7))+" 次   ›",false);
             alerts.Click+=(s,e)=>Drill("异常请求",r=>true,7);
-            top.Children.Add(Pair(Text("已定价 "+known.Count+" / "+rows.Count+" 次   ·   未定价 "+Num(rows.Where(r=>!r.Price.HasValue).Sum(r=>r.Total??0))+" Token   ·   含所有代理",12,Muted),alerts,8));
+            var controls=Horizontal();
+            controls.Children.Add(alerts);
+            controls.Children.Add(Link("账单核对  ›",OpenReview,true));
+            top.Children.Add(Pair(Truncated("已计价 "+audit.Priced+" / "+audit.Count+" 次   ·   "+audit.Ratio+
+                "     缺价 "+audit.MissingRate+"   缺用量 "+audit.MissingUsage+"   排除 "+audit.Excluded,12,Muted),controls,8));
             var hero=Card(top);hero.Background=CapsuleBackground(false);hero.BorderBrush=Brush("#344D77");view.Children.Add(hero);
             view.Children.Add(TrendPanel(rows,chartKind,bucket,true));
-            view.Children.Add(Rankings(rows));
+            view.Children.Add(Rankings(rows.Where(r=>!r.Uncertain).ToList()));
             var list=rows.GroupBy(r=>r.Thread).Select(g=>new HistoryThread{Id=g.Key,Title=TitleOf(g.First()),Project=ProjectOf(g.First()),Rows=g.ToList()}).ToList();
             view.Children.Add(Pair(Text("仅含有时间的请求明细，金额按已定价部分合计。",12,Muted),ExportButtons(list,true,RangeLabel()),10));
             view.Children.Add(Note(exportNotice??syncLabel,Muted));

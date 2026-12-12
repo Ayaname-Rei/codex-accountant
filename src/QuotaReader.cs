@@ -42,7 +42,7 @@ namespace CodexUsageMonitor
                 try
                 {
                     Send(server,Ledger.Json.Serialize(new {id=1,method="initialize",@params=new {
-                        clientInfo=new {name="codex-usage-monitor",version="0.6.0"},capabilities=new {explicitGatewayOauth=true}}}));
+                        clientInfo=new {name="codex-usage-monitor",version="0.7.0"},capabilities=new {explicitGatewayOauth=true}}}));
                     Receive(server,clock,1);
                     Send(server,Ledger.Json.Serialize(new {method="initialized"}));
                     Send(server,Ledger.Json.Serialize(new {id=2,method="account/rateLimits/read"}));
@@ -173,9 +173,31 @@ namespace CodexUsageMonitor
     {
         private readonly List<QuotaSample> samples=new List<QuotaSample>();
         private readonly Dictionary<string,int> notified=new Dictionary<string,int>();
+        private DateTimeOffset changedOwner;
+        private readonly Dictionary<string,DateTimeOffset> changedWindows=new Dictionary<string,DateTimeOffset>();
+        internal bool ChangedSince(QuotaWindow w,DateTimeOffset start)
+        {
+            DateTimeOffset changed;
+            return changedOwner>=start || (changedWindows.TryGetValue(w.Id,out changed) && changed>=start);
+        }
         internal void Add(QuotaSample next)
         {
             var last=samples.LastOrDefault();
+            if(last!=null)
+            {
+                if(last.Owner!=next.Owner || next.At<=last.At)changedOwner=next.At;
+                foreach(var win in next.Windows)
+                {
+                    var previous=last.Windows.FirstOrDefault(w=>w.Id==win.Id);
+                    if(previous!=null && (previous.Key!=win.Key || previous.Used>win.Used))
+                    {
+                        bool cleanReset=previous.Reset>0 && previous.Reset<=next.At.ToUnixTimeSeconds()
+                            && win.Reset>previous.Reset && (win.Minutes==300 || win.Minutes==10080)
+                            && win.Reset-win.Minutes*60>=previous.Reset;
+                        if(!cleanReset)changedWindows[win.Id]=next.At;
+                    }
+                }
+            }
             if(last==null || next.Owner!=last.Owner || next.At<=last.At || (next.At-last.At).TotalMinutes>15)
             {
                 samples.Clear();
@@ -184,7 +206,7 @@ namespace CodexUsageMonitor
             samples.RemoveAll(s=>(next.At-s.At).TotalMinutes>60);
             samples.Add(next);
         }
-        internal double? Speed(QuotaWindow window,DateTimeOffset now)
+        internal QuotaSample Baseline(QuotaWindow window,DateTimeOffset now)
         {
             var last=samples.LastOrDefault();
             if(last==null || last.Owner==null || last.Stale(now) || window.Reset==0 || window.Expired(now))return null;
@@ -198,7 +220,14 @@ namespace CodexUsageMonitor
                 count++; prev=point.Used;
                 duration=(last.At-samples[i].At).TotalHours;
             }
-            return count>=3 && duration>=1.0/6 && window.Used>prev?(double?)((window.Used-prev)/duration):null;
+            return count>=3 && duration>=1.0/6 && window.Used>prev?samples[samples.Count-count]:null;
+        }
+        internal double? Speed(QuotaWindow window,DateTimeOffset now)
+        {
+            var start=Baseline(window,now);
+            if(start==null)return null;
+            var first=start.Windows.First(w=>w.Key==window.Key);
+            return (window.Used-first.Used)/(samples.Last().At-start.At).TotalHours;
         }
         internal int Alert(QuotaWindow win,int[] levels)
         {

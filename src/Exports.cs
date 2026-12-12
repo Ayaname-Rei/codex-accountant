@@ -54,14 +54,14 @@ namespace CodexUsageMonitor
         }
         private IEnumerable<object[]> RawReport(IEnumerable<HistoryThread> source,bool detail)
         {
-            if(detail)yield return new object[]{"对话","对话 ID","时间 "+Zone,"轮次","模型","代理","状态","输入","缓存读取","缓存写入","输出","推理","Token","API 估值 USD","未缓存输入 USD","缓存读取 USD","缓存写入 USD","输出 USD","档位","强度","耗时(秒)","来源","响应 ID","备注","项目","核对状态","缓存净节省 USD","计价依据","匹配方式"};
+            if(detail)yield return new object[]{"对话","对话 ID","时间 "+Zone,"轮次","模型","代理","状态","输入","缓存读取","缓存写入","输出","推理","Token","API 估值 USD","未缓存输入 USD","缓存读取 USD","缓存写入 USD","输出 USD","档位","强度","耗时(秒)","来源","响应 ID","备注","项目","核对状态","缓存净节省 USD","计价依据","匹配方式","核对原因"};
             else yield return new object[]{"对话","对话 ID","项目","创建 "+Zone,"更新 "+Zone,"已归档","累计 Token","有明细 Token","已计价 Token","请求数","API 估值 USD","覆盖情况","关联子代理 USD（单列）"};
             foreach(var b in source)
             {
                 if(!detail)
                 {
                     yield return new object[]{b.Title,b.Id,b.Project,b.Date(b.Created),b.Date(b.Updated),b.Archived?"是":"否",b.Total>0?(long?)b.Total:null,
-                        Sum(b.Rows,r=>r.Total),b.Priced,b.Rows.Count==0?(int?)null:b.Rows.Count,b.Fee,b.Coverage,Estimate(b.Children)};
+                        Sum(b.Rows,r=>r.Total),b.Priced,b.Rows.Count==0?(int?)null:new CoverageStats(b.Rows).Count,b.Fee,b.Coverage,Estimate(b.Children)};
                     continue;
                 }
                 foreach(var r in b.Rows.Concat(b.Children).OrderByDescending(x=>x.Time))
@@ -70,7 +70,7 @@ namespace CodexUsageMonitor
                     yield return new object[]{TitleOf(r),r.Thread,r.Time.ToOffset(DisplayZone).ToString("yyyy-MM-dd HH:mm:ss",Format),r.Turn,r.Model,r.Agent,r.Status,
                         r.Input,r.Cached,Ledger.Number(r.Post,"cacheWrite"),r.Output,r.Reasoning,r.Total,r.Price,
                         paid?(decimal?)r.InputPrice:null,paid?(decimal?)r.CachedPrice:null,paid?(decimal?)r.WritePrice:null,paid?(decimal?)r.OutputPrice:null,
-                        r.Band,r.Effort,r.Duration,r.Origin,r.Response,r.Thread!=b.Id?"关联子代理，单列":"",ProjectOf(r),r.Reason,paid?(decimal?)r.NetSaved:null,r.Basis,Ledger.Text(r.Post,"match")};
+                        r.Band,r.Effort,r.Duration,r.Origin,r.Response,r.Thread!=b.Id?"关联子代理，单列":"",ProjectOf(r),r.Reason,paid?(decimal?)r.NetSaved:null,r.Basis,Ledger.Text(r.Post,"match"),r.Issue};
                 }
             }
         }
@@ -172,7 +172,7 @@ namespace CodexUsageMonitor
         private IEnumerable<object[]> Groups(IEnumerable<UsageAttempt> usage,bool projects,Aliases aliases)
         {
             yield return new object[]{projects?"项目":"模型","请求","已计价","Token","API 估值 USD","缓存净节省 USD"};
-            foreach(var g in usage.GroupBy(r=>projects?ProjectOf(r):r.Model).OrderByDescending(g=>Estimate(g)))
+            foreach(var g in usage.Where(r=>r.Post!=null && !r.Uncertain).GroupBy(r=>projects?ProjectOf(r):r.Model).OrderByDescending(g=>Estimate(g)))
             {
                 var fee=Estimate(g);
                 yield return new object[]{projects?aliases.Name("项目",g.Key):g.Key,g.Count(),g.Count(r=>r.Price.HasValue),
@@ -189,11 +189,14 @@ namespace CodexUsageMonitor
             var rows=aliases.Apply(Report(list,detail),detail);
             var usage=list.SelectMany(b=>detail?b.TaskRows:b.Rows).ToList();
             string scope=periodLabel??(detail?"所选对话与全部关联子代理":"筛选的对话累计值，关联子代理单列");
+            var audit=new CoverageStats(usage);
             var summary=new List<object[]>{
                 new object[]{"统计口径","数值"},new object[]{"范围",scope},new object[]{"价格快照",prices.Label},
-                new object[]{"请求数",usage.Count},new object[]{"已定价",usage.Count(r=>r.Price.HasValue)},
+                new object[]{"已结束请求（排除疑似重复）",audit.Count},new object[]{"已计价",audit.Priced},
+                new object[]{"请求计价率",audit.Ratio},new object[]{"缺少单价",audit.MissingRate},
+                new object[]{"缺少用量",audit.MissingUsage},new object[]{"估值范围",audit.Label},
                 new object[]{"Token（明细）",Sum(usage,r=>r.Total)},new object[]{"API 估值 USD",Estimate(usage)},
-                new object[]{"疑似重复（未计价）",usage.Count(r=>r.Uncertain)},new object[]{"脱敏",redact?"是":"否"}};
+                new object[]{"疑似重复（未计价）",audit.Excluded},new object[]{"脱敏",redact?"是":"否"}};
             if(cny){summary.Add(new object[]{"USD/CNY",fx});summary.Add(new object[]{"API 估值 CNY",Estimate(usage)*fx});}
             if(comparison!=null)summary.AddRange(comparison);
             using(var file=File.Open(path,FileMode.CreateNew,FileAccess.Write))
@@ -223,6 +226,8 @@ namespace CodexUsageMonitor
                     else
                     {
                         output.Write("<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>Codex 用量监控</title><style>body{background:#101318;color:#edf3ff;font:14px system-ui;margin:32px}table{border-collapse:collapse;white-space:nowrap}td,th{padding:12px;border-bottom:1px solid #324158;text-align:right}th{background:#20314e;color:#95e6da;position:sticky;top:0}tr:hover{background:#1c2a41}td:first-child{text-align:left;max-width:340px;overflow:hidden;text-overflow:ellipsis}</style><h1>Codex · "+Esc(scope)+"</h1><p>API 价格估算，未计价项留空。价格快照 "+Esc(prices.Label)+"</p><table>");
+                        foreach(var line in summary.Skip(3).Take(9))output.Write("<tr><th>"+Esc((string)line[0])+"</th><td>"+Esc(Convert.ToString(line[1]??"—",Format))+"</td></tr>");
+                        output.Write("</table><table>");
                         if(comparison!=null)
                         {
                             foreach(var line in comparison)output.Write("<tr><th>"+Esc((string)line[0])+"</th><td>"+Esc((string)line[1])+"</td></tr>");

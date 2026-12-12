@@ -19,7 +19,7 @@ using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 using ShapePath = System.Windows.Shapes.Path;
 
-[assembly: System.Reflection.AssemblyVersion("0.6.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.7.0.0")]
 namespace CodexUsageMonitor
 {
     internal sealed partial class Monitor
@@ -92,8 +92,10 @@ namespace CodexUsageMonitor
             Directory.CreateDirectory(spool);
             Directory.CreateDirectory(home);
             prices = new Prices(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "prices.json"),home);
+            try{priceBaseline=RuleFileStamp(PricePath);}catch(IOException){}catch(UnauthorizedAccessException){}
             ledger = new Ledger(Path.Combine(home, "usage.sqlite"));
             LoadPreferences();
+            LoadBudgetHistory();
             InitQuota();
             Load(true);
         }
@@ -221,15 +223,16 @@ namespace CodexUsageMonitor
             if (demo) ShowPanel();
         }
 
-        private async void Synchronize(bool force,string retry=null)
+        private async void Synchronize(bool force,string retry=null,string[] batch=null)
         {
             if(sync==null || syncing)return;
             syncing=true;
             bool changed=force;
             try
             {
-                var result=await System.Threading.Tasks.Task.Run(()=>sync.Scan(force,retry));
+                var result=await System.Threading.Tasks.Task.Run(()=>sync.Scan(force,retry,batch));
                 if(closing)return;
+                historyReady=true;
                 if(result!=null)
                 {
                     changed=true;
@@ -239,7 +242,7 @@ namespace CodexUsageMonitor
                         (sync.Failed>0?"  ·  "+sync.Failed+" 条重试中":"");
                 }
             }
-            catch(Exception){changed=true;syncLabel="历史同步暂不可用，将自动重试"; }
+            catch(Exception){historyReady=false;changed=true;syncLabel="历史同步暂不可用，将自动重试"; }
             finally {syncing=false; nextSync=DateTime.UtcNow.AddSeconds(8);}
             if(changed && panel!=null && panel.IsVisible && !closing && !Searching())Refresh();
         }
@@ -261,7 +264,7 @@ namespace CodexUsageMonitor
                     demoBook.Summarize();
                     if(demoBook.Rows.Count>0){demoBook.Created=demoBook.Rows.Last().Time.ToUnixTimeSeconds();demoBook.Updated=demoBook.Rows.First().Time.ToUnixTimeSeconds();}
                 }
-                foreach(var b in books.Values){b.Title=b.Id==DemoThread?"示例工作区":"示例对话 B";b.Total=b.Measured;}
+                foreach(var b in books.Values){b.ProjectKey="demo-main";b.Title=b.Id==DemoThread?"示例工作区":"示例对话 B";b.Total=b.Measured;}
                 SeedProjects();
                 var example=Book(DemoThread);
                 if(example!=null)
@@ -269,7 +272,7 @@ namespace CodexUsageMonitor
                     var parent=example;
                     for(int n=1;n<=3;n++)
                     {
-                        var node=new HistoryThread{Id="demo-agent-"+n,Title=new[]{"代码审查","单元测试","结果整理"}[n-1],Child=true,Parent=parent.Id,Project=example.Project};
+                        var node=new HistoryThread{Id="demo-agent-"+n,Title=new[]{"代码审查","单元测试","结果整理"}[n-1],Child=true,Parent=parent.Id,Project=example.Project,ProjectKey=example.ProjectKey};
                         for(int j=0;j<3;j++)
                         {
                             var end=DateTime.UtcNow.AddSeconds(-155+19*j+8*n);
@@ -598,7 +601,8 @@ namespace CodexUsageMonitor
             int index=tabs.SelectedIndex;
             if(index<0)return;
             if(index==0)conversationTag.Text="全局账单   /   按请求时间";
-            if(index==5)conversationTag.Text="账户额度   /   独立于 API 估值";
+            if(index==5)conversationTag.Text="账户额度   /   API 等值估算";
+            if(index==7 && insight==3 && reviewGlobal)conversationTag.Text="全局核对   /   按请求时间";
             if(index==3 && drill!=null)conversationTag.Text="全局明细   /   "+drill;
             if(prices.Current)conversationTag.Text="当前价试算  /  "+conversationTag.Text;
             switch(index)
@@ -641,15 +645,16 @@ namespace CodexUsageMonitor
             for(int projectId=0;projectId<names.Length;projectId++)
             {
                 string id=(projectId+1)+"0000000-0000-4000-8000-000000000003";
-                var b=new HistoryThread{Id=id,Title=names[projectId]+" · 示例任务",Project=names[projectId]};
+                var b=new HistoryThread{Id=id,Title=names[projectId]+" · 示例任务",ProjectKey="demo-"+projectId,Project=names[projectId]};
                 for(int day=0;day<7;day++)
                 for(int n=0;n<counts[day]-projectId*2;n++)
                 {
                     var time=Today.AddDays(day-6).AddMinutes(day==6?0:9*60+n*17);
+                    if(projectId==2 && day==2 && n==0)time=Today.AddDays(-5).AddHours(18);
                     var row=new UsageAttempt{Post=new Dictionary<string,object>{
                         {"thread",id},{"turn","example-"+day+"-"+n/3},{"request",day+"-"+n},{"status","completed"},
                         {"input",9000+day*1100+n*460},{"cached",7500+n*380},{"cacheWrite",1000},{"output",1100+day*200},
-                        {"model",projectId==0?"gpt-6.3-astra":"gpt-6-sol"},{"utc",new DateTimeOffset(time,DisplayZone).UtcDateTime.ToString("o")}}};
+                        {"model",projectId==2 && (day<2 || (day==2 && n==0))?"demo-pro":projectId==0?"gpt-6.3-astra":"gpt-6-sol"},{"utc",new DateTimeOffset(time,DisplayZone).UtcDateTime.ToString("o")}}};
                     row.Price=prices.Cost(row);
                     b.Rows.Add(row);
                 }
@@ -746,10 +751,12 @@ namespace CodexUsageMonitor
             }
             if(requireFixtures)
             {
-                for(int page=1;page<=8;page++)
+                for(int page=1;page<=10;page++)
                 {
                     if(page<=3)Inspect(page);
                     else if(page<=6)Configure(page-3);
+                    else if(page==9){overview=0;OpenReview();}
+                    else if(page==10)RenderPreviewFixture();
                     else {overview=page-6;tabs.SelectedIndex=0;Refresh();}
                     panelRoot.Measure(size);panelRoot.Arrange(new Rect(size));panelRoot.UpdateLayout();
                     Render(panelRoot,size,"extra-"+page+".png");

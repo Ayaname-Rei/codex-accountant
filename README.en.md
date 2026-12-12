@@ -10,8 +10,8 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 Use Windows x64 with the packaged Codex desktop app, .NET Framework 4.8 and PowerShell 7. Optional `zstd.exe` support lets the importer read compressed history. Make sure it is available before installing.
 
-1. Use `./Package.ps1` to generate the 0.6.0 ZIP and checksum in `dist/`, or select an available published release. The binaries are unsigned. Compare the output of `Get-FileHash .\CodexUsageMonitor-0.6.0-windows-x64.zip -Algorithm SHA256` with the checksum and review [the installer](packaging/Install.ps1).
-2. Extract the ZIP. Open PowerShell 7 in the extracted directory and run `./Install.ps1 -Start`. For an existing 0.2.0, 0.3.0, 0.4.0 or 0.5.0 installation, use `./Install.ps1 -CompanionOnly -Start` to keep the existing hook.
+1. Use `./Package.ps1` to generate the 0.7.0 ZIP and checksum in `dist/`, or select an available published release. The binaries are unsigned. Compare the output of `Get-FileHash .\CodexUsageMonitor-0.7.0-windows-x64.zip -Algorithm SHA256` with the checksum and review [the installer](packaging/Install.ps1).
+2. Extract the ZIP. Open PowerShell 7 in the extracted directory and run `./Install.ps1 -Start`. For an existing 0.2.0, 0.3.0, 0.4.0, 0.5.0 or 0.6.0 installation, use `./Install.ps1 -CompanionOnly -Start` to keep the existing hook.
 3. Review the local plugin **Codex 用量监控** in Codex’s hook settings. Reopen a named chat. Hover over the capsule to preview, click to interact and press Esc to dismiss. If two chats have the same title, rename one to resume matching.
 
 For a synthetic preview without registering the plugin, run this from the extracted directory.
@@ -23,11 +23,11 @@ For a synthetic preview without registering the plugin, run this from the extrac
 ## Reading a bill
 
 - **全局总览** groups requests by completion date across all projects. Open rankings and chart columns to inspect matching requests.
-- **额度中心** shows multiple quota windows. Optional four-minute refresh uses Codex to query limits and account identity. Low-quota alerts are opt-in.
+- **额度中心** shows multiple quota windows. Optional four-minute refresh uses Codex to query limits and account identity. Low-quota alerts are opt-in. The 5-hour and weekly cards estimate API-equivalent capacity and remaining value from local Codex costs and observed consumption. The windows overlap. Do not add their values. Estimates assume a stable model mix and a single account on this machine. They carry no cash value.
 - **对话总览** shows the active conversation. **用量分析** groups usage by model, agent, reasoning effort or time. Dates default to UTC+08:00.
 - **调用明细** breaks down requests and turns. Linked subagent requests are shown separately and may increase the row count.
 - **历史对话** searches by title or ID and filters by project, activity and archive status. Export CSV, five-sheet XLSX, Markdown or HTML from the overview or history pages.
-- **控制中心** controls the capsule, redaction, USD/CNY display, thresholds and history sync. Missing prices or incomplete token breakdowns can leave some requests unpriced.
+- **控制中心** controls the capsule, redaction, USD/CNY display, thresholds and history sync. Set independent monthly project limits, preview pricing changes across all projects and undo the last saved change. The global audit separates missing rates, incomplete usage and excluded duplicate candidates.
 
 - **成本诊断** shows recent usage rates, estimated context occupancy, agent costs, request durations and reconciliation. Choose weekly or monthly reports on the overview. Set optional budgets, custom rates, local backups and manual external imports in Control Center.
 

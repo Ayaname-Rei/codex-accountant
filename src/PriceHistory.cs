@@ -107,10 +107,20 @@ namespace CodexUsageMonitor
             Rules=rows;
             byModel=rows.GroupBy(x=>x.Model).ToDictionary(g=>g.Key,g=>g.OrderByDescending(x=>x.From,StringComparer.Ordinal).ToList());
         }
+        // Share immutable catalogs, never the active rule index or trial mode.
+        internal Prices WithRules(List<RateRule> rows)
+        {
+            var copy=(Prices)MemberwiseClone();
+            copy.Current=false;
+            copy.Use(rows);
+            return copy;
+        }
         internal decimal? Cost(UsageAttempt item)
         {
             if(item.Post==null || item.Uncertain)return null;
             item.Reason="缺少用量";
+            item.Problem=!item.Input.HasValue?"缺输入量":!item.Output.HasValue?"缺输出量":
+                !item.Cached.HasValue?"缺缓存读取量":"用量拆分无效";
             item.Band="";
             item.NetSaved=item.Saved=item.InputPrice=item.OutputPrice=item.CachedPrice=item.WritePrice=0;
             var edition=this;

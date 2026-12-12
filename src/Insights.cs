@@ -103,7 +103,7 @@ namespace CodexUsageMonitor
             return notes;
         }
 
-        private static readonly string[] BudgetNames={"单次请求","当前对话","今日","本周","本月","单个项目 / 月","子代理合计 / 任务"};
+        private static readonly string[] BudgetNames={"单次请求","当前对话","今日","本周","本月","项目默认 / 月","子代理合计 / 任务"};
         private decimal[] budgets=new decimal[7];
         private bool notifyBudget,notifyContext;
         private readonly Dictionary<string,int> sent=new Dictionary<string,int>();
@@ -116,6 +116,7 @@ namespace CodexUsageMonitor
         private Dictionary<string,decimal?> projectFees;
         private void ComputeBudgets()
         {
+            IndexProjects();
             var today=totalsDate;
             var start=StartOfWeek(today);
             var month=Bucket(today,3);
@@ -129,12 +130,12 @@ namespace CodexUsageMonitor
                 if(date>=month)monthly.Add(row);
             }
             monthFee=Estimate(monthly);
-            projectFees=monthly.GroupBy(x=>ProjectOf(x)??"").ToDictionary(g=>g.Key,g=>Estimate(g));
+            projectFees=monthly.GroupBy(x=>ProjectId(Book(x.Thread))).ToDictionary(g=>g.Key,g=>Estimate(g));
         }
         private decimal?[] Amounts(HistoryThread b)
         {
             decimal? project=null;
-            if(b!=null && projectFees!=null)projectFees.TryGetValue(b.Project??"",out project);
+            if(b!=null && projectFees!=null)projectFees.TryGetValue(ProjectId(b),out project);
             var last=b==null?null:b.Rows.FirstOrDefault(r=>r.Post!=null && !r.Uncertain);
             return new decimal?[]{last==null?null:last.Price,b==null?null:b.Fee,todayFee,weekFee,monthFee,project,b==null?null:Estimate(b.Children)};
         }
@@ -159,23 +160,11 @@ namespace CodexUsageMonitor
                 if(context!=null && context.Level>0 && Crossed("c"+b.Id+"|"+b.Samples.Where(x=>x.Compact).Select(x=>x.Stamp).LastOrDefault(),context.Level))
                     alerts.Add("上下文约 "+Percent(context.Percent));
             }
-            if(notifyBudget && !prices.Current)
-            {
-                var amounts=Amounts(b);
-                var last=b==null?null:b.Rows.FirstOrDefault(r=>r.Post!=null && !r.Uncertain);
-                string id=b==null?"":b.Id,month=Today.ToString("yyyyMM",Format);
-                var keys=new[]{last==null?"":id+RequestKey(last),id,Today.Ticks.ToString(),StartOfWeek(Today).Ticks.ToString(),month,month+(b==null?"":b.Project),id};
-                for(int i=0;i<budgets.Length;i++)
-                {
-                    int level=Level(amounts[i],budgets[i]);
-                    if(level>0 && Crossed(i+"|"+keys[i]+"|"+budgets[i].ToString(Format),level))
-                        alerts.Add(BudgetNames[i]+"估值达到预算 "+level+"%");
-                }
-            }
+            if(notifyBudget && !prices.Current && totalsDate==Today && (historyReady || sync==null || !syncing))alerts.AddRange(BudgetEvents(b));
             if(alerts.Count==0)return;
             alertUntil=now.AddSeconds(15);
             tray.Visible=true;
-            tray.ShowBalloonTip(9000,"Codex 用量提醒",string.Join("  ·  ",alerts),System.Windows.Forms.ToolTipIcon.Warning);
+            tray.ShowBalloonTip(9000,"Codex 用量提醒",string.Join("  ·  ",alerts.Take(3))+(alerts.Count>3?" 等 "+alerts.Count+" 项":""),System.Windows.Forms.ToolTipIcon.Warning);
         }
     }
 }

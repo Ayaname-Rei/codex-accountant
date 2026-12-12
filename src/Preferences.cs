@@ -147,6 +147,7 @@ namespace CodexUsageMonitor
         private void ReadOptions(string[] lines)
         {
             ReadControls(lines);
+            ReadProjectLimits(lines);
             autoQuota=lines.Contains("autoQuota=on");
             notifyQuota=lines.Contains("notify=on");
             redact=lines.Contains("redact=on");
@@ -178,7 +179,8 @@ namespace CodexUsageMonitor
                     notifyBudget?"budgetAlert=on":"budgetAlert=off",notifyContext?"contextAlert=on":"contextAlert=off",
                     showCost?"cost=on":"cost=off",hover?"hover=on":"hover=off",showCount?"count=on":"count=off",
                     autoQuota?"autoQuota=on":"autoQuota=off",notifyQuota?"notify=on":"notify=off",redact?"redact=on":"redact=off",
-                    "limits="+string.Join(",",limits),"slots="+string.Join(",",slots),"fx="+fx.ToString(Format),cny?"currency=CNY":"currency=USD"};
+                    "limits="+string.Join(",",limits),"slots="+string.Join(",",slots),"fx="+fx.ToString(Format),cny?"currency=CNY":"currency=USD"}
+                .Concat(overrides.Select(p=>"projectLimit="+p.Key+","+p.Value.ToString(Format))).ToArray();
         }
         private void SaveOptions()
         {

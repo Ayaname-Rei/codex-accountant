@@ -83,16 +83,16 @@ namespace CodexUsageMonitor
                         string key;
                         if(!projects.TryGetValue(project,out key))
                             using(var hash=System.Security.Cryptography.SHA256.Create())
-                                projects[project]=key=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(project.ToUpperInvariant())),0,4).Replace("-","");
+                                projects[project]=key=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(project.ToUpperInvariant()))).Replace("-","");
                         project=project.Substring(Math.Max(project.LastIndexOf('\\'),project.LastIndexOf('/'))+1);
                         items.Add(new HistoryThread { Id=id,Title="对话 "+id.Substring(0,8),Total=IntField(values,1),Created=IntField(values,2),
-                            Updated=IntField(values,3),Archived=IntField(values,4)!=0,ProjectKey=key,Project=project.Length==0?"未分组":project,Model=Field(values,6),
+                            Updated=IntField(values,3),Archived=IntField(values,4)!=0,ProjectKey=project.Length==0?null:"codex-"+key,Project=project.Length==0?"未分组":project,Model=Field(values,6),
                             File=Field(values,7),Child=IntField(values,8)!=0,Parent=ConversationFocus.NormalizeThreadId(Field(values,9)) });
                         return 0;
                     });
             }
             foreach(var group in items.GroupBy(t=>t.Project,StringComparer.OrdinalIgnoreCase).Where(g=>g.Select(t=>t.ProjectKey).Distinct().Count()>1))
-                foreach(var t in group)t.Project+=" · "+t.ProjectKey;
+                foreach(var t in group)t.Project+=" · "+(t.ProjectKey==null?"未知":t.ProjectKey.Substring(6,8));
             var byId=items.ToDictionary(t=>t.Id);
             string names=Path.Combine(root,"session_index.jsonl");
             if(File.Exists(names))

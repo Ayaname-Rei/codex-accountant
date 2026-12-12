@@ -74,8 +74,10 @@ namespace CodexUsageMonitor
             return found;
         }
 
-        internal Dictionary<string,HistoryThread> Scan(bool force,string retry=null)
+        internal Dictionary<string,HistoryThread> Scan(bool force,string retry=null,string[] batch=null)
         {
+            var rebuild=new HashSet<string>(batch??new string[0]);
+            if(retry!=null)rebuild.Add(retry);
             if(root==null)
                 using(var directory=new LocalConversationDirectory(home))root=Path.GetFullPath(directory.IndexHome()).TrimEnd('\\');
             string decoder=Path.Combine(home,"zstd.path");
@@ -106,7 +108,7 @@ namespace CodexUsageMonitor
                             files.TryGetValue(key,out file);
                             var f=new FileInfo(path);
                             string stamp=f.CreationTimeUtc.Ticks+".v6."+f.LastWriteTimeUtc.Ticks+"."+f.Length;
-                            if(item.Id==retry)file=null;
+                            if(rebuild.Contains(item.Id))file=null;
                             if(file==null || stamp!=file.Stamp)
                             {
                                 bool reset=path.EndsWith(".zst") || file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(f.CreationTimeUtc.Ticks+".v6.");
@@ -141,7 +143,7 @@ namespace CodexUsageMonitor
                     catch(Exception) { item.Error="同步失败，将重试";Failed++; }
                     string revision=string.Join(";",revisions);
                     Tuple<string,List<UsageAttempt>,List<WindowSample>> hit;
-                    if(item.Id!=retry && normalized.TryGetValue(item.Id,out hit) && hit.Item1==revision)
+                    if(!rebuild.Contains(item.Id) && normalized.TryGetValue(item.Id,out hit) && hit.Item1==revision)
                     {
                         item.Rows=hit.Item2;
                         item.Samples=hit.Item3;
@@ -155,7 +157,7 @@ namespace CodexUsageMonitor
                     item.File=null;
                 }
             }
-            string next=string.Join("|",catalog.Select(t=>t.Id+":"+t.Total+":"+t.Updated+":"+t.Title+":"+t.Parent+":"+t.Project+":"+t.Child+":"+t.Archived+":"+t.Error+":"+t.Rows.Count));
+            string next=string.Join("|",catalog.Select(t=>t.Id+":"+t.Total+":"+t.Updated+":"+t.Title+":"+t.Parent+":"+t.Project+":"+t.ProjectKey+":"+t.Child+":"+t.Archived+":"+t.Error+":"+t.Rows.Count));
             if(!force && next==signature && Changed==0)return null;
             signature=next;
             return catalog.ToDictionary(t=>t.Id);
@@ -203,7 +205,7 @@ namespace CodexUsageMonitor
             {
                 HistoryThread src;
                 if(!catalog.TryGetValue(id,out src))src=new HistoryThread {Id=id,Project=grouped[id].First().Project,Title="对话 "+id.Substring(0,Math.Min(8,id.Length)),Child=grouped[id].First().Agent=="子代理",Parent=grouped[id].First().Session};
-                var book=new HistoryThread {Id=id,Title=src.Title,Total=src.Total,Child=src.Child,Project=src.Project,Parent=src.Parent,Model=src.Model,
+                var book=new HistoryThread {Id=id,Title=src.Title,Total=src.Total,Child=src.Child,Project=src.Project,ProjectKey=src.ProjectKey,Parent=src.Parent,Model=src.Model,
                     Created=src.Created,Updated=src.Updated,Samples=src.Samples,Archived=src.Archived,Error=src.Error};
                 books[id]=book;
                 if(!grouped.Contains(id))
