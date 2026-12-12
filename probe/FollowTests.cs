@@ -14,7 +14,7 @@ namespace CodexUsageMonitor
         {
             try
             {
-                string fixture="qa-04/test-index";
+                string fixture="qa-05/test-index";
                 var names=Path.Combine(fixture,"session_index.jsonl");
                 var state=Path.Combine(fixture,"state_5.sqlite");
                 Directory.CreateDirectory(fixture);

@@ -12,11 +12,11 @@ cd codex-accountant
 ./Build.ps1 -Test
 ```
 
-测试用合成数据生成独立索引，无需登录 Codex 或注册插件。测试文件写入 `qa-04/`，请勿把真实数据目录放在这里。
+测试用合成数据生成独立索引，无需登录 Codex 或注册插件。测试文件写入 `qa-05/`，请勿把真实数据目录放在这里。
 
 | 位置 | 职责 |
 | --- | --- |
-| `src/Monitor.cs`、`Views.cs`、`BillViews.cs` | WPF 胶囊、五个面板和演示数据 |
+| `src/Monitor.cs`、`Views.cs`、`BillViews.cs`、`Dashboard.cs`、`QuotaPage.cs`、`Preferences.cs` | WPF 胶囊、七个面板和演示数据 |
 | `src/ActiveConversationTracker.cs`、`LocalTitleIndex.cs` | 前台窗口和标题匹配 |
 | `src/UsageHook.cs`、`Ledger.cs` | 事件筛选、SQLite 台账和分项计价 |
 | `src/History.cs`、`HistorySync.cs` | 历史索引、计量记录、增量缓存与去重 |
@@ -27,7 +27,7 @@ cd codex-accountant
 ## 提交变更
 
 - 请给出复现步骤、预期行为和测试结果。涉及价格时请提供公开来源、适用模型与生效范围，保留原许可。
-- 改动界面后可检查 `qa-04/demo/panel-1.png` 至 `panel-5.png`。只提交经过检查的合成示例。
+- 改动界面后可检查 `qa-05/demo/panel-1.png` 至 `panel-7.png`。只提交经过检查的合成示例。
 - 不要附上真实会话文件、数据库、配置、账户信息、导出报表或未脱敏截图。请阅读[安全与隐私](SECURITY.md)。
 - 提交代码即表示同意按项目的 [MIT 许可](LICENSE) 分发该贡献。
 

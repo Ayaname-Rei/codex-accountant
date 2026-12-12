@@ -19,10 +19,12 @@ namespace CodexUsageMonitor
         private static FrameworkElement TabLabel(int index)
         {
             string[] icons = {
+                "M2 2H7V7H2Z M11 2H16V7H11Z M2 11H7V16H2Z M11 11H16V16H11Z",
                 "M1 9H5L7 3L10 15L12 7L14 9H17",
                 "M3 15V10 M9 15V3 M15 15V7",
                 "M2 4H3 M7 4H16 M2 9H3 M7 9H16 M2 14H3 M7 14H16",
                 "M3 3V8H8 M3 8 A7 7 0 1 1 4 13 M10 5V10L13 12",
+                "M2 14 A8 8 0 1 1 16 14 M9 11 L13 6",
                 "M2 5H5 M9 5H16 M2 13H10 M14 13H16 M5 3H9V7H5Z M10 11H14V15H10Z"
             };
             var row = Horizontal();
@@ -99,7 +101,7 @@ namespace CodexUsageMonitor
         {
             if (scopeError) return "采集列表写入失败，请检查监控数据目录的权限和容量。";
             if (conversation.Focus.ThreadId != null) return "已识别对话，等待可计价的请求或同步本地历史。";
-            if (current.Reason == "ambiguous") return "有多条同名对话。为其中一条改名后，监控会自动恢复。";
+            if (current.Reason == "ambiguous") return "请在历史对话按项目和短 ID 选择账单。标题唯一后将恢复自动跟随。";
             if (current.Reason == "title-unavailable") return "打开有标题的本地对话后，此处会自动更新。";
             if (current.State == "对话索引不可用") return "暂时无法读取 Codex 本地索引，正在重试。";
             return "等待 Codex 显示可唯一识别的本地对话。";
@@ -119,7 +121,7 @@ namespace CodexUsageMonitor
             string status=book==null?current.State:running>0?running+" 个请求中":book.Coverage;
             var top=new StackPanel();
             var numbers=new UniformGrid {Columns=3};
-            numbers.Children.Add(Metric("API 估算费用 · USD",Cost(Estimate(complete)),Mint,30));
+            numbers.Children.Add(Metric("API 估算费用 · "+(cny?"CNY":"USD"),Cost(Estimate(complete)),Mint,30));
             numbers.Children.Add(Metric(total.HasValue?"对话累计 Token":"已采集 Token",Num(total??Sum(complete,r=>r.Total)),Ink,28));
             int turns=rows.Where(r=>r.Turn!=null).Select(r=>r.Turn).Distinct().Count();
             numbers.Children.Add(Metric("请求次数   /   已记录轮次",rows.Count==0?"暂无明细":rows.Count+"  /  "+(turns>0?turns.ToString():"未知"),Accent,27));
@@ -135,9 +137,11 @@ namespace CodexUsageMonitor
             var hero=Card(top,new Thickness(18,14,18,14));
             hero.Background=CapsuleBackground(false);
             hero.BorderBrush=Brush("#314562");
+            if(book!=null && book.Children.Count>0)
+                top.Children.Add(Pair(Text("整个任务 · 含所有层级子代理",12,Violet),Value(Cost(Estimate(book.TaskRows)),16,Violet),8));
             view.Children.Add(hero);
             var trace=new StackPanel();
-            var points=complete.Where(r=>traceMoney?r.Price.HasValue:r.Total.HasValue).Take(24).Reverse().ToList();
+            var points=complete.Take(24).Reverse().ToList();
             trace.Children.Add(Pair(Strong("最近请求",14,Ink),Segments(new[]{"Token","费用"},traceMoney?1:0,i=>{traceMoney=i==1;Refresh();})));
             trace.Children.Add(Trace(points,traceMoney));
             if(points.Count>0)trace.Children.Add(Pair(Text(points.First().Time.ToOffset(DisplayZone).ToString("MM-dd HH:mm",Format),11,Muted),Text(points.Last().Time.ToOffset(DisplayZone).ToString("MM-dd HH:mm",Format),11,Muted),6));
@@ -146,13 +150,13 @@ namespace CodexUsageMonitor
             var byRound=fees.Where(r=>r.Turn!=null).GroupBy(r=>r.Turn).ToList();
             summary.Children.Add(Pair(Text("单轮平均",12,Muted),Value(Cost(byRound.Count==0?(decimal?)null:byRound.Average(g=>g.Sum(r=>r.Price.Value))),13,Ink),3));
             summary.Children.Add(Pair(Text("单次最高",12,Muted),Value(Cost(fees.Select(r=>r.Price).DefaultIfEmpty(null).Max()),13,Ink),7));
-            summary.Children.Add(Pair(Text("缓存节省估值",12,Muted),Value(Cost(fees.Count==0?(decimal?)null:fees.Sum(r=>r.Saved)),13,Mint),7));
-            summary.Children.Add(Pair(Text("子代理 · 单列",12,Muted),Value(book==null || book.Children.Count==0?"暂无关联":Cost(Estimate(book.Children)),13,Violet),7));
+            summary.Children.Add(Pair(Text("缓存净节省",12,Muted),Value(Cost(fees.Count==0?(decimal?)null:fees.Sum(r=>r.NetSaved)),13,Mint),7));
+            summary.Children.Add(Pair(Text("全部子代理",12,Muted),Value(book==null || book.Children.Count==0?"暂无关联":Cost(Estimate(book.Children)),13,Violet),7));
             var trend=Split(Card(trace),Card(summary));
             trend.Margin=new Thickness(0,10,0,10);
             view.Children.Add(trend);
             var lower=new StackPanel();
-            lower.Children.Add(Pair(Strong("最近有用量的请求",14,Ink),Truncated(last==null?"暂无明细":last.Model+"    /    "+last.PriceLabel,13,Accent)));
+            lower.Children.Add(Pair(Strong("最近有用量的请求",14,Ink),Truncated(last==null?"暂无明细":last.Model+"    /    "+PriceOf(last),13,Accent)));
             if(unavailable)lower.Children.Add(Note("最新请求"+latest.Status+"，未返回 Token。",Warm));
             if(last!=null)
             {
@@ -174,7 +178,7 @@ namespace CodexUsageMonitor
             }
             var quota = new StackPanel();
             quota.Children.Add(Pair(Strong("账户额度",14,Ink),QuotaButton()));
-            quota.Children.Add(QuotaReader.View(home));
+            quota.Children.Add(QuotaView(true));
             var stream = new StackPanel();
             var official=Action("查询官方用量",false);
             official.IsEnabled=book!=null && !demo && !readingOfficial;
@@ -201,13 +205,16 @@ namespace CodexUsageMonitor
             return view;
         }
 
-        private static FrameworkElement Trace(List<UsageAttempt> points,bool money)
+        private FrameworkElement Trace(List<UsageAttempt> points,bool money)
         {
             if (points.Count == 0) return Note("收到请求用量后显示趋势。",Muted);
             var plot = new Grid { Height=60, Margin=new Thickness(0,8,0,0) };
             Func<UsageAttempt,long> measure=r=>money?(long)(r.Price.Value*10000000m):r.Total.Value;
-            long min=points.Min(measure);
-            long max=points.Max(measure);
+            Func<UsageAttempt,bool> available=r=>money?r.Price.HasValue:r.Total.HasValue;
+            var measured=points.Where(available).ToList();
+            if(measured.Count==0)return Note("最近请求暂无可用数据。",Muted);
+            long min=measured.Min(measure);
+            long max=measured.Max(measure);
             plot.ToolTip=money?Money(min/10000000m)+" – "+Money(max/10000000m):"范围 "+Num(min)+" – "+Num(max)+" Token";
             plot.SizeChanged += (sender,e) => {
                 plot.Children.Clear();
@@ -215,19 +222,28 @@ namespace CodexUsageMonitor
                 var line = new Polyline { Stroke=Accent, StrokeThickness=2, StrokeLineJoin=PenLineJoin.Round };
                 var fill = new Polygon { Fill=new LinearGradientBrush(Color.FromArgb(85,112,162,255),Color.FromArgb(0,112,162,255),90) };
                 for(int j=0;j<3;j++) plot.Children.Add(new Line { X1=0,X2=w+8,Y1=j*25+5,Y2=j*25+5,Stroke=Brush("#2D3A4C"),StrokeDashArray=new DoubleCollection { 3,4 } });
-                plot.Children.Add(fill);
+                if(measured.Count==points.Count)plot.Children.Add(fill);
                 plot.Children.Add(line);
                 fill.Points.Add(new Point(4,59));
                 for(int i=0;i<points.Count;i++)
                 {
                     double x = 4 + w * (points.Count == 1 ? .5 : i / (double)(points.Count-1));
+                    if(!available(points[i]))
+                    {
+                        var missing=new Ellipse {Width=6,Height=6,Stroke=Warm,StrokeThickness=1.5,VerticalAlignment=VerticalAlignment.Top,
+                            HorizontalAlignment=HorizontalAlignment.Left,Margin=new Thickness(x-3,51,0,0),ToolTip=PriceOf(points[i])};
+                        plot.Children.Add(missing);
+                        line=new Polyline {Stroke=Accent,StrokeThickness=2};
+                        plot.Children.Add(line);
+                        continue;
+                    }
                     double y = max == min ? 30 : 55 - 50d * (measure(points[i])-min) / (max-min);
                     line.Points.Add(new Point(x,y)); fill.Points.Add(new Point(x,y));
                     bool end = i == points.Count-1;
                     var dot = new Ellipse { Width=end ? 8 : 5,Height=end ? 8 : 5,Fill=end ? Mint : Accent,
                         HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top,
                         Margin=new Thickness(x-(end ? 4 : 2.5),y-(end ? 4 : 2.5),0,0),
-                        ToolTip=points[i].Time.ToOffset(DisplayZone).ToString("HH:mm:ss",Format)+"   "+(money?points[i].PriceLabel:Num(points[i].Total)+" Token") };
+                        ToolTip=points[i].Time.ToOffset(DisplayZone).ToString("HH:mm:ss",Format)+"   "+(money?PriceOf(points[i]):Num(points[i].Total)+" Token") };
                     plot.Children.Add(dot);
                 }
                 fill.Points.Add(new Point(w+4,59));
@@ -239,11 +255,12 @@ namespace CodexUsageMonitor
         {
             var view = View();
             var days = new[] { 1,7,30,0 };
+            if(taskScope && SelectedBook!=null)rows=SelectedBook.TaskRows.ToList();
             var filter = Segments(new[] { "今天","7 天","30 天","全部" },Array.IndexOf(days,period),i=>{ period=days[i]; Refresh(); });
-            view.Children.Add(Toolbar("用量与 API 估值",filter));
+            view.Children.Add(Pair(Segments(new[]{"主对话","整个任务"},taskScope?1:0,i=>{taskScope=i==1;Refresh();}),filter));
             var today = DateTimeOffset.UtcNow.ToOffset(DisplayZone).Date;
-            var selected = rows.Where(r=>r.Post != null && (period==0 || r.Time.ToOffset(DisplayZone).Date>=today.AddDays(1-period))).ToList();
-            var cache = selected.Where(r=>r.Input.HasValue && r.Cached.HasValue && r.Cached <= r.Input && r.Output.HasValue).ToList();
+            var selected = rows.Where(r=>!r.Uncertain && r.Post != null && (period==0 || r.Time.ToOffset(DisplayZone).Date>=today.AddDays(1-period))).ToList();
+            var cache = selected.Where(r=>r.ValidSplit && !r.Uncertain).ToList();
             long input = cache.Sum(r=>r.Input.Value);
             long cached = cache.Sum(r=>r.Cached.Value);
             var overview = new StackPanel();
@@ -253,12 +270,12 @@ namespace CodexUsageMonitor
             grid.Children.Add(Metric("缓存命中率",input==0 ? "—" : (100d*cached/input).ToString("0.0",Format)+"%",Mint,25));
             overview.Children.Add(grid);
             var bar = new Grid { Height=7, Margin=new Thickness(0,16,0,10),Background=Track };
-            var legend = new UniformGrid { Columns=3 };
+            var legend = new UniformGrid { Columns=4 };
             bool valid = cache.Count>0;
-            long?[] parts = { valid ? (long?)(input-cached) : null, Sum(cache,r=>r.Cached), Sum(cache,r=>r.Output) };
-            string[] names = { "非缓存输入","缓存读取","输出" };
-            Brush[] colors = { Accent,Mint,Violet };
-            for (int i=0;i<3;i++)
+            long?[] parts = { Sum(cache,r=>r.Ordinary), Sum(cache,r=>r.Cached), Sum(cache,r=>r.Written), Sum(cache,r=>r.Output) };
+            string[] names = { "普通输入","缓存读取","缓存写入","输出" };
+            Brush[] colors = { Accent,Mint,Warm,Violet };
+            for (int i=0;i<4;i++)
             {
                 if (valid && parts[i]>0)
                 {
@@ -269,11 +286,15 @@ namespace CodexUsageMonitor
                 }
                 var item = Horizontal();
                 item.Children.Add(new Ellipse { Width=7,Height=7,Fill=colors[i],Margin=new Thickness(0,0,6,0) });
-                item.Children.Add(Text(names[i]+"   "+Num(parts[i]),12,Muted));
+                item.Children.Add(Truncated(names[i]+"   "+Num(parts[i]),12,Muted));
                 legend.Children.Add(item);
             }
             overview.Children.Add(bar);
             overview.Children.Add(legend);
+            var priced=cache.Where(r=>r.Price.HasValue).ToList();
+            overview.Children.Add(Pair(Text("读取 "+Cost(priced.Count==0?(decimal?)null:priced.Sum(r=>r.CachedPrice))+"    写入 "+Cost(priced.Count==0?(decimal?)null:priced.Sum(r=>r.WritePrice)),12,Muted),
+                Text("净节省 "+Cost(priced.Count==0?(decimal?)null:priced.Sum(r=>r.NetSaved)),12,Mint),9));
+            if(cache.Any(r=>Ledger.Number(r.Post,"cacheWrite")==null))overview.Children.Add(Note("部分请求未提供缓存写入量，按 0 估算。",Muted));
             view.Children.Add(Card(overview));
             var trend = Section(period==1 ? "每小时用量" : period==0 ? "每月用量" : "每日用量");
             var measured = selected.Where(r=>r.Total.HasValue).ToList();
@@ -317,6 +338,7 @@ namespace CodexUsageMonitor
             details.Margin = new Thickness(0,12,0,5);
             view.Children.Add(details);
             view.Children.Add(Analysis(selected));
+            view.Children.Add(TrendPanel(cache,2,period==1?0:period==0?3:1,false));
             view.Children.Add(Note("含完整明细 "+cache.Count+" 次    ·    已定价 "+selected.Count(r=>r.Price.HasValue)+" / "+selected.Count+" 次请求    ·    统计时间 UTC+08:00",Muted));
             return view;
         }
@@ -348,18 +370,39 @@ namespace CodexUsageMonitor
         {
             var view=View();
             var agents = new[] { "全部","主代理","子代理" };
-            if(SelectedBook!=null)rows=rows.Concat(SelectedBook.Children).OrderByDescending(r=>r.Time).ToList();
-            var filtered = rows.Where(r=>agent=="全部" || agent==r.Agent).ToList();
+            if(drill!=null)
+                rows=GlobalRows().Where(drillFilter).ToList();
+            else if(SelectedBook!=null)rows=SelectedBook.TaskRows.ToList();
+            var filtered = rows.Where(r=>(agent=="全部" || agent==r.Agent) && IsAlert(r,anomaly)).OrderByDescending(r=>r.Time).ToList();
+            if(!byTurn)
+            {
+                if(callOrder==1)filtered=filtered.OrderByDescending(r=>r.Price).ToList();
+                if(callOrder==2)filtered=filtered.OrderByDescending(r=>r.Duration).ToList();
+                if(callOrder==3)filtered=filtered.OrderByDescending(r=>r.Total).ToList();
+            }
             var filter = Segments(agents,Array.IndexOf(agents,agent),i=>{ agent=agents[i]; callsPage=0; selectedCall=null; Refresh(); });
             var filters=Horizontal();
             filters.Children.Add(Segments(new[]{"逐次","按轮次"},byTurn?1:0,i=>{byTurn=i==1;callsPage=0;openTurn=null;Refresh();}));
             filter.Margin=new Thickness(12,0,0,0);
             filters.Children.Add(filter);
-            view.Children.Add(Toolbar("请求 "+filtered.Count+" 次  ·  含关联代理",filters));
+            var options=Horizontal();
+            options.Children.Add(MenuChoice(Alerts[anomaly],Alerts,s=>{anomaly=Array.IndexOf(Alerts,s);callsPage=0;Refresh();}));
+            if(!byTurn)options.Children.Add(MenuChoice(Orders[callOrder],Orders,s=>{callOrder=Array.IndexOf(Orders,s);callsPage=0;Refresh();}));
+            if(drill!=null)
+            {
+                var exit=Action("退出全局明细",true);
+                exit.Click+=(s,e)=>{drill=null;callsPage=anomaly=0;Refresh();};
+                options.Children.Add(exit);
+            }
+            var head=new StackPanel();
+            head.Children.Add(Pair(Truncated(filtered.Count+" 次  ·  "+Cost(Estimate(filtered))+"  ·  "+(drill??"含所有层级子代理"),14,Ink),filters));
+            head.Children.Add(Pair(Truncated("高费用 ≥ US$1    低缓存 < 20%（输入 ≥ 1,000）",12,Muted),options,7));
+            head.Margin=new Thickness(0,0,0,9);
+            view.Children.Add(head);
             if (filtered.Count==0)
             {
                 var blank=Section("暂无调用记录");
-                blank.Children.Add(Note(rows.Count==0 ? EmptyHint() : "当前代理没有请求，可切换到全部。",Muted));
+                blank.Children.Add(Note(rows.Count==0 ? EmptyHint() : "当前筛选条件下没有请求。",Muted));
                 view.Children.Add(Card(blank));
                 return view;
             }
@@ -373,7 +416,7 @@ namespace CodexUsageMonitor
             var focus=batch.FirstOrDefault(r=>RequestKey(r)==selectedCall) ?? batch.FirstOrDefault(r=>r.Price.HasValue) ?? batch[0];
             foreach(var r in batch)
             {
-                var labels=new[] { r.Time.ToOffset(DisplayZone).ToString("HH:mm:ss",Format),r.Agent,r.Model,r.Status,Num(r.Input),Num(r.Cached),Num(r.Output),r.PriceLabel };
+                var labels=new[] { r.Time.ToOffset(DisplayZone).ToString("HH:mm:ss",Format),r.Agent,r.Model,r.Status,Num(r.Input),Num(r.Cached),Num(r.Output),PriceOf(r) };
                 var button=new Button { HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new Thickness(0),BorderThickness=new Thickness(0),
                     Background=r==focus ? Brush("#22334D") : Brushes.Transparent,
                     Content=CallLine(labels,r.Status=="完成" ? Mint : Warm,false) };
@@ -402,14 +445,7 @@ namespace CodexUsageMonitor
         {
             var refresh=Action(refreshing ? "刷新中…" : "刷新额度",true);
             refresh.IsEnabled=!refreshing && !demo;
-            refresh.Click+=async (sender,e)=>{
-                if (refreshing) return;
-                refreshing=true;
-                Refresh();
-                try { await System.Threading.Tasks.Task.Run(()=>QuotaReader.Refresh(home)); }
-                catch (Exception) { issue="无法保存额度快照，请检查数据目录。"; }
-                finally { refreshing=false; Refresh(); }
-            };
+            refresh.Click+=(sender,e)=>{refresh.IsEnabled=false;refresh.Content="刷新中…";RefreshQuota();};
             return refresh;
         }
 
@@ -423,6 +459,7 @@ namespace CodexUsageMonitor
                 showCost=!lines.Contains("cost=off");
                 hover=!lines.Contains("hover=off");
                 showCount=!lines.Contains("count=off");
+                ReadOptions(lines);
             }
             catch (IOException) { preferenceError="无法读取显示偏好。"; }
             catch (UnauthorizedAccessException) { preferenceError="无法读取显示偏好。"; }
@@ -433,15 +470,7 @@ namespace CodexUsageMonitor
             var toggle=new CheckBox { Content=name,IsChecked=enabled,Foreground=Ink,Margin=new Thickness(0,2,0,2) };
             toggle.Click+=(sender,e)=>{
                 change(toggle.IsChecked==true);
-                if (capsule!=null) capsule.Width=showCost ? CapsuleCostWidth : CapsuleWidth;
-                try
-                {
-                    File.WriteAllLines(Path.Combine(home,"display.txt"),new[] { showCost ? "cost=on" : "cost=off", hover ? "hover=on" : "hover=off",showCount?"count=on":"count=off" });
-                    preferenceError=null;
-                }
-                catch (IOException) { preferenceError="无法保存显示偏好。"; }
-                catch (UnauthorizedAccessException) { preferenceError="无法保存显示偏好。"; }
-                Refresh();
+                SaveOptions();
             };
             return toggle;
         }
@@ -450,8 +479,8 @@ namespace CodexUsageMonitor
         {
             var view=View();
             var title=Section("标题栏胶囊");
-            title.Children.Add(Toggle("显示 API 估算费用",showCost,b=>showCost=b));
-            title.Children.Add(Toggle("显示模型调用次数",showCount,b=>showCount=b));
+            title.Children.Add(Toggle("显示对话费用",showCost,b=>{showCost=b;if(b)EnsureSlot(2); }));
+            title.Children.Add(Toggle("显示模型调用次数",showCount,b=>{showCount=b;if(b)EnsureSlot(3); }));
             title.Children.Add(Toggle("悬停时预览面板",hover,b=>hover=b));
             var demoBar=Horizontal();
             demoBar.Children.Add(Pulse(16,Accent));
@@ -465,6 +494,7 @@ namespace CodexUsageMonitor
                 "切换对话后自动更新。重名或标题缺失时暂停显示，避免混入其他对话。",Muted));
             follow.Children.Add(Note("已识别的对话 ID 加入本地采集列表，切走后仍能记录后续请求。",Muted));
             view.Children.Add(Split(Card(title),Card(follow)));
+            view.Children.Add(OptionControls());
             var ledgerView=new StackPanel();
             ledgerView.Children.Add(Pair(Strong("本地采集",14,Ink),QuotaButton()));
             ledgerView.Children.Add(Pair(Text("当前对话",13,Muted),Text(Scoped().Count()+" 次请求",13,Ink),10));

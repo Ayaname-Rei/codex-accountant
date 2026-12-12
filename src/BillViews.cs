@@ -15,7 +15,7 @@ namespace CodexUsageMonitor
         private string search="",project="全部项目";
         private TextBox searchBox;
         private StackPanel results;
-        private bool Searching() { return searchBox!=null && searchBox.IsKeyboardFocusWithin; }
+        private bool Searching() { return System.Windows.Input.Keyboard.FocusedElement is TextBox; }
 
         private static FrameworkElement MenuChoice(string title,IEnumerable<string> items,Action<string> pick)
         {
@@ -38,9 +38,9 @@ namespace CodexUsageMonitor
         {
             var view=View();
             var bar=Horizontal();
-            var projects=new[]{"全部项目"}.Concat(books.Values.Where(b=>!b.Child).Select(b=>b.Project).Distinct().OrderBy(p=>p));
+            var projects=new[]{"全部项目"}.Concat(books.Values.Select(b=>b.Project).Distinct().OrderBy(p=>p));
             bar.Children.Add(MenuChoice(project,projects,s=>{project=s;historyPage=0;Refresh();}));
-            string[] dates={"全部时间","近 7 天","近 30 天","近 90 天"};
+            string[] dates={"全部时间","7 天内活跃","30 天内活跃","90 天内活跃"};
             bar.Children.Add(MenuChoice(dates[historyDays],dates,s=>{historyDays=Array.IndexOf(dates,s);historyPage=0;Refresh();}));
             string[] states={"全部对话","未归档","已归档","子代理"};
             bar.Children.Add(MenuChoice(states[archiveMode],states,s=>{archiveMode=Array.IndexOf(states,s);historyPage=0;Refresh();}));
@@ -54,6 +54,8 @@ namespace CodexUsageMonitor
             searchBox.TextChanged+=(sender,e)=>{search=((TextBox)sender).Text;historyPage=0;RenderResults();};
             box.Children.Add(searchBox);
             view.Children.Add(Pair(box,bar));
+            if(current.Reason=="ambiguous" && search.Length==0)
+                view.Children.Add(Note("同名对话优先显示，请按项目与短 ID 选择账单。仅浏览，不改变前台采集归属。",Warm));
             results=new StackPanel();view.Children.Add(results);
             RenderResults();
             return view;
@@ -65,7 +67,7 @@ namespace CodexUsageMonitor
             var src=books.Values.Where(b=>b.Child==(archiveMode==3) && (archiveMode!=1 || !b.Archived) && (archiveMode!=2 || b.Archived) &&
                 (project=="全部项目" || project==b.Project) && b.Updated>=after &&
                 (b.Id.IndexOf(term,StringComparison.OrdinalIgnoreCase)>=0 || b.Title.IndexOf(term,StringComparison.OrdinalIgnoreCase)>=0));
-            return src.OrderByDescending(b=>order==1?b.Fee??-1:order==2?Math.Max(b.Total,b.Measured):order==3?b.Rows.Count:b.Updated).ThenBy(b=>b.Id).ToList();
+            return src.OrderByDescending(b=>current.Reason=="ambiguous" && b.Title==current.Title).ThenByDescending(b=>order==1?b.Fee??-1:order==2?Math.Max(b.Total,b.Measured):order==3?b.Rows.Count:b.Updated).ThenBy(b=>b.Id).ToList();
         }
 
         private static Grid BillLine(string[] values,bool header,bool active)
@@ -119,7 +121,7 @@ namespace CodexUsageMonitor
             {
                 bool active=b.Id==conversation.Focus.ThreadId;
                 string amount=b.Fee.HasValue?Money(b.Fee.Value):b.Coverage=="缺少单价"?"缺少单价":"暂无估值";
-                var display=BillLine(new[]{(active?"●  ":"")+(b.Archived?"[已归档] ":"")+b.Title,b.Project,Num(b.Total>0?b.Total:Sum(b.Rows,r=>r.Total)),
+                var display=BillLine(new[]{(active?"●  ":"")+(b.Archived?"[已归档] ":"")+b.Title+(current.Reason=="ambiguous"?" · "+b.Id.Substring(Math.Max(0,b.Id.Length-8)):""),b.Project,Num(b.Total>0?b.Total:Sum(b.Rows,r=>r.Total)),
                     b.Rows.Count>0?b.Rows.Count.ToString():"未知",amount,b.Coverage},false,active);
                 var line=SelectLine(display,active,()=>Browse(b.Id));
                 line.ToolTip=b.Title+"\n"+b.Project+"   ·   "+b.Date(b.Updated)+"\n"+b.Id;
@@ -136,7 +138,7 @@ namespace CodexUsageMonitor
         private FrameworkElement Breakdown(UsageAttempt r)
         {
             var info=new StackPanel();
-            info.Children.Add(Pair(Strong("API 估值  ·  "+r.PriceLabel,14,Mint),Text(r.Origin+"    /    "+r.Band+"    /    推理强度 "+r.Effort,12,Muted)));
+            info.Children.Add(Pair(Strong("API 估值  ·  "+PriceOf(r),14,Mint),Text(r.Origin+"    /    "+r.Band+"    /    推理强度 "+r.Effort,12,Muted)));
             if(r.Price.HasValue)
             {
                 var amounts=new UniformGrid {Columns=4,Margin=new Thickness(0,8,0,0)};
@@ -148,6 +150,13 @@ namespace CodexUsageMonitor
             }
             else info.Children.Add(Note(r.Total==null?"请求未返回可计价的 Token 明细。":"请核对模型价格及输入、输出和缓存字段。",Warm));
             info.Children.Add(Truncated("轮次 "+(r.Turn??"未知")+"     ·     尝试 "+(Ledger.Number(r.Post??r.Pre,"attempt").HasValue?Num(Ledger.Number(r.Post??r.Pre,"attempt")):"未知")+"     ·     "+r.Model,11,Muted));
+            if(drill!=null)
+            {
+                var open=Action("查看该对话",true);
+                open.Click+=(s,e)=>Browse(r.Thread);
+                info.Children.Add(Pair(Truncated(ProjectOf(r)+" / "+TitleOf(r),12,Muted),open,7));
+            }
+            if(r.Uncertain)info.Children.Add(Note("候选记录不唯一，暂不计入费用。",Warm));
             var card=Card(info);
             card.Margin=new Thickness(0,8,0,0);
             return card;
@@ -172,7 +181,7 @@ namespace CodexUsageMonitor
                 {
                     foreach(var r in g)
                     {
-                        var detail=Pair(Truncated(r.Time.ToOffset(DisplayZone).ToString("HH:mm:ss",Format)+"    "+r.Agent+"    "+r.Model+"    "+r.Status+"    "+Num(r.Total)+" Token",12,Muted),Value(r.PriceLabel,13,Accent));
+                        var detail=Pair(Truncated(r.Time.ToOffset(DisplayZone).ToString("HH:mm:ss",Format)+"    "+r.Agent+"    "+r.Model+"    "+r.Status+"    "+Num(r.Total)+" Token",12,Muted),Value(PriceOf(r),13,Accent));
                         detail.Margin=new Thickness(31,5,14,5);
                         table.Children.Add(SelectLine(detail,RequestKey(r)==selectedCall,()=>{selectedCall=RequestKey(r)==selectedCall?null:RequestKey(r);Refresh();}));
                         if(selectedCall==RequestKey(r))table.Children.Add(Breakdown(r));
@@ -190,8 +199,7 @@ namespace CodexUsageMonitor
             var stack=new StackPanel();
             var choices=new[]{"模型","代理","推理强度","每小时","每日","每周"};
             stack.Children.Add(Pair(Strong("费用拆分",14,Ink),Segments(choices,dimension,i=>{dimension=i;Refresh();})));
-            var selected=dimension==1 && SelectedBook!=null?rows.Concat(SelectedBook.Children.Where(r=>r.Post!=null && (period==0 ||
-                r.Time.ToOffset(DisplayZone).Date>=DateTimeOffset.UtcNow.ToOffset(DisplayZone).Date.AddDays(1-period)))).ToList():rows;
+            var selected=rows;
             var groups=selected.GroupBy(r=>{
                 var d=r.Time.ToOffset(DisplayZone).DateTime;
                 switch(dimension)
@@ -206,7 +214,7 @@ namespace CodexUsageMonitor
             });
             foreach(var g in groups)
                 stack.Children.Add(Pair(Truncated(g.Key+"     ·     "+g.Count()+" 次     ·     "+Num(Sum(g,r=>r.Total))+" Token",12,Ink),Value(Cost(Estimate(g)),13,Mint),7));
-            if(dimension==1)stack.Children.Add(Note("子代理在此单列，未加进主对话金额。",Muted));
+
             return Card(stack);
         }
     }

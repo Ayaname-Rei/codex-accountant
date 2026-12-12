@@ -9,6 +9,34 @@ namespace CodexUsageMonitor
 {
     internal static class LocalTitleIndex
     {
+        [ThreadStatic] private static string cachedNames;
+        [ThreadStatic] private static long cachedLength, cachedWrite;
+        [ThreadStatic] private static Dictionary<string,string> cachedLabels;
+        private static Dictionary<string,string> Labels(string names)
+        {
+            var info=new FileInfo(names);
+            long length=info.Length,stamp=info.LastWriteTimeUtc.Ticks;
+            if(cachedLabels!=null && cachedNames==names && length==cachedLength && stamp==cachedWrite)return cachedLabels;
+            var parsed=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            var json=new JavaScriptSerializer{MaxJsonLength=65536,RecursionLimit=12};
+            using(var file=File.Open(names,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            using(var reader=new StreamReader(file,new UTF8Encoding(false,true),true))
+            {
+                string line;
+                while((line=reader.ReadLine())!=null)
+                {
+                    if(line.Length==0)continue;
+                    var row=json.DeserializeObject(line) as Dictionary<string,object>;
+                    string key=ConversationFocus.NormalizeThreadId(Ledger.Text(row,"id"));
+                    if(key!=null)parsed[key]=DesktopConversationTitle.Normalize(Ledger.Text(row,"thread_name"));
+                }
+            }
+            info.Refresh();
+            if(info.Length!=length || info.LastWriteTimeUtc.Ticks!=stamp)throw new IOException("标题索引正在更新");
+            cachedLabels=parsed;cachedLength=length;cachedWrite=stamp;cachedNames=names;
+            return parsed;
+        }
+
         // Desktop can rename a conversation without changing threads.title.
         // The last desktop label wins for each ID. Never pick the newest of two matches.
         internal static string Resolve(string names, string database, string title, out long? total, out string reason)
@@ -16,21 +44,7 @@ namespace CodexUsageMonitor
             total = null;
             reason = "index-unavailable";
             if (!File.Exists(names) || !File.Exists(database) || string.IsNullOrWhiteSpace(title)) return null;
-            var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            var json = new JavaScriptSerializer { MaxJsonLength = 65536, RecursionLimit = 12 };
-            using (var file = File.Open(names, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            using (var reader = new StreamReader(file, new UTF8Encoding(false, true), true))
-            {
-                if (file.Length > 12000000) return null;
-                string line;
-                while ((line = reader.ReadLine()) != null)
-                {
-                    if (line.Length == 0) continue;
-                    var row = json.DeserializeObject(line) as Dictionary<string, object>;
-                    string key = ConversationFocus.NormalizeThreadId(Ledger.Text(row, "id"));
-                    if (key != null) labels[key] = DesktopConversationTitle.Normalize(Ledger.Text(row, "thread_name"));
-                }
-            }
+            var labels=Labels(names);
             string id = null;
             foreach (var pair in labels)
             {

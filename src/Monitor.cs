@@ -19,7 +19,7 @@ using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 using ShapePath = System.Windows.Shapes.Path;
 
-[assembly: System.Reflection.AssemblyVersion("0.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.5.0.0")]
 namespace CodexUsageMonitor
 {
     internal sealed partial class Monitor
@@ -37,12 +37,12 @@ namespace CodexUsageMonitor
         private const double CapsuleCostWidth = 326;
         private static readonly CultureInfo Format = CultureInfo.InvariantCulture;
         private static readonly TimeSpan DisplayZone = TimeSpan.FromHours(8);
-        private static readonly string[] PageNames = { "对话总览", "用量分析", "调用明细", "历史对话", "控制中心" };
+        private static readonly string[] PageNames = { "全局总览", "对话总览", "用量分析", "调用明细", "历史对话", "额度中心", "控制中心" };
         private readonly Ledger ledger;
         private readonly Prices prices;
         private readonly string home, spool;
         private readonly bool demo;
-        private readonly ContentControl[] content = new ContentControl[5];
+        private readonly ContentControl[] content = new ContentControl[PageNames.Length];
         private List<UsageAttempt> attempts = new List<UsageAttempt>();
         private Window capsule, panel;
         private TabControl tabs;
@@ -93,6 +93,7 @@ namespace CodexUsageMonitor
             prices = new Prices(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "prices.json"));
             ledger = new Ledger(Path.Combine(home, "usage.sqlite"));
             LoadPreferences();
+            InitQuota();
             Load(true);
         }
 
@@ -138,7 +139,7 @@ namespace CodexUsageMonitor
                 conversation.ShowVisible(null, attempts);
             }
             capsule = new Window {
-                Width = showCost ? CapsuleCostWidth : CapsuleWidth, Height = 30, WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
+                Width = BarWidth, Height = 30, WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
                 ShowActivated = false, ShowInTaskbar = false, AllowsTransparency = true, Background = Brushes.Transparent
             };
             capsule.Resources = ControlTheme();
@@ -247,8 +248,11 @@ namespace CodexUsageMonitor
             if(demo)
             {
                 foreach(var b in books.Values){b.Title=b.Id==DemoThread?"示例工作区":"示例对话 B";b.Total=b.Measured;}
+                SeedProjects();
                 syncLabel="示例数据 · 不访问本机历史";
             }
+            lastRoundRequest=null;
+            ResetTotals();
         }
 
         private HistoryThread Book(string id)
@@ -260,13 +264,15 @@ namespace CodexUsageMonitor
         private void Browse(string id)
         {
             browsing=id; callsPage=0; selectedCall=openTurn=null; agent="全部"; period=0;
-            tabs.SelectedIndex=0; Refresh();
-            ((ScrollViewer)((TabItem)tabs.Items[0]).Content).ScrollToHome();
+            drill=null; anomaly=0; taskScope=false;
+            tabs.SelectedIndex=1; Refresh();
+            ((ScrollViewer)((TabItem)tabs.Items[1]).Content).ScrollToHome();
         }
 
         private void Tick()
         {
             DateTime now = DateTime.UtcNow;
+            QuotaTick(now);
             if(now>=nextSync && !demo)Synchronize(false);
             if (now >= nextImport)
             {
@@ -302,7 +308,7 @@ namespace CodexUsageMonitor
                 {
                     if (next.Id != visibleThread)
                     {
-                        if(browsing==null){callsPage = 0; selectedCall=openTurn=null;}
+                        if(browsing==null && drill==null){callsPage = 0; selectedCall=openTurn=null;}
                         if(next.Id!=null && Book(next.Id)==null)nextSync=DateTime.MinValue;
                         scopeError = false;
                         if (next.Id != null) AuthorizeVisible(next.Id);
@@ -314,6 +320,7 @@ namespace CodexUsageMonitor
                 }
             }
             string summary = CapsuleText();
+            label.Foreground=CapsuleColor();
             if (label.Text != summary)
             {
                 label.Text = summary;
@@ -328,7 +335,7 @@ namespace CodexUsageMonitor
             placed = canPlace;
             // The notification area is only a fallback when the Codex title bar is too narrow.
             if (show) needsTrayFallback = !canPlace;
-            bool needTray = demo || needsTrayFallback;
+            bool needTray = demo || needsTrayFallback || now<alertUntil;
             if (tray.Visible != needTray) tray.Visible = needTray;
         }
 
@@ -342,6 +349,7 @@ namespace CodexUsageMonitor
         {
             panelPreview = false;
             if (browsing!=null) {browsing=null;callsPage=0;openTurn=selectedCall=null;}
+            drill=null;
             if (panel != null && panel.IsVisible) panel.Hide();
         }
 
@@ -369,20 +377,6 @@ namespace CodexUsageMonitor
             catch (UnauthorizedAccessException error) { issue = error.Message; return true; }
         }
 
-        private string CapsuleText()
-        {
-            if (conversation.Focus.ThreadId == null) return "用量  ·  " + current.State;
-            var book=Book(conversation.Focus.ThreadId);
-            var data=book==null?new List<UsageAttempt>():book.Rows;
-            long? total=current.Tokens??(book!=null && book.Measured>0?(long?)book.Measured:null);
-            bool running=data.Take(30).Any(r=>r.Running);
-            if(!total.HasValue)return running?"请求中  ·  等待用量":syncing?"正在同步历史":"当前对话  ·  暂无用量";
-            string state=running?"请求中":current.Tokens.HasValue?"累计":"已采集";
-            string flag=book==null || !current.Tokens.HasValue || current.Tokens==book.Priced?"":book.Priced>current.Tokens?"待核对":"部分";
-            string usd=book!=null && book.Fee.HasValue?flag+"≈$"+book.Fee.Value.ToString("0.0000",Format):syncing?"同步中":"暂无估值";
-            return state+"  "+Num(total)+" Token"+(showCost?"  ·  "+usd:"")+(showCount && data.Count>0?"  ·  "+data.Count+" 次":"");
-        }
-
         private void ShowPanel(bool preview = false)
         {
             if (panel == null)
@@ -408,6 +402,7 @@ namespace CodexUsageMonitor
             panel.ShowActivated = !preview;
             panel.Topmost = preview;
             Load(true);
+            if(preview)tabs.SelectedIndex=1;
             Refresh();
             panel.Show();
             if (placed) WindowAnchor.PlacePanel(panel, capsule);
@@ -456,6 +451,8 @@ namespace CodexUsageMonitor
                 var scroll = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = content[i] };
                 tabs.Items.Add(new TabItem { Header = TabLabel(i), Content = scroll });
             }
+            tabs.SelectedIndex=1;
+            tabs.SelectionChanged+=(sender,e)=>{if(e.Source==tabs)Refresh();};
             root.Children.Add(tabs);
             Refresh();
             return root;
@@ -472,11 +469,21 @@ namespace CodexUsageMonitor
             conversationTag.ToolTip=browsing??conversation.Focus.ThreadId;
             conversationTag.Foreground=pinned?Violet:conversation.Focus.ThreadId==null?Warm:Accent;
             var rows=selected!=null?selected.Rows:new List<UsageAttempt>();
-            content[0].Content=Live(rows);
-            content[1].Content=Stats(rows);
-            content[2].Content=Calls(rows);
-            content[3].Content=HistoryPage();
-            content[4].Content=Settings();
+            int index=tabs.SelectedIndex;
+            if(index<0)return;
+            if(index==0)conversationTag.Text="全局账单   /   按请求时间";
+            if(index==5)conversationTag.Text="账户额度   /   独立于 API 估值";
+            if(index==3 && drill!=null)conversationTag.Text="全局明细   /   "+drill;
+            switch(index)
+            {
+                case 0: content[index].Content=Dashboard();break;
+                case 1: content[index].Content=Live(rows);break;
+                case 2: content[index].Content=Stats(rows);break;
+                case 3: content[index].Content=Calls(rows);break;
+                case 4: content[index].Content=HistoryPage();break;
+                case 5: content[index].Content=QuotaPage();break;
+                case 6: content[index].Content=Settings();break;
+            }
         }
 
         private IEnumerable<UsageAttempt> Scoped()
@@ -497,6 +504,32 @@ namespace CodexUsageMonitor
             }
             catch (IOException) { scopeError = true; }
             catch (UnauthorizedAccessException) { scopeError = true; }
+        }
+
+        private void SeedProjects()
+        {
+            var names=new[]{"文档检索","代码审查","数据分析"};
+            var counts=new[]{5,12,8,19,15,26,21};
+            for(int projectId=0;projectId<names.Length;projectId++)
+            {
+                string id=(projectId+1)+"0000000-0000-4000-8000-000000000003";
+                var b=new HistoryThread{Id=id,Title=names[projectId]+" · 示例任务",Project=names[projectId]};
+                for(int day=0;day<7;day++)
+                for(int n=0;n<counts[day]-projectId*2;n++)
+                {
+                    var time=Today.AddDays(day-6).AddMinutes(day==6?0:9*60+n*17);
+                    var row=new UsageAttempt{Post=new Dictionary<string,object>{
+                        {"thread",id},{"turn","example-"+day+"-"+n/3},{"request",day+"-"+n},{"status","completed"},
+                        {"input",9000+day*1100+n*460},{"cached",7500+n*380},{"cacheWrite",1000},{"output",1100+day*200},
+                        {"model",projectId==0?"gpt-6.3-astra":"gpt-6-sol"},{"utc",new DateTimeOffset(time,DisplayZone).UtcDateTime.ToString("o")}}};
+                    row.Price=prices.Cost(row);
+                    b.Rows.Add(row);
+                }
+                b.Rows=b.Rows.OrderByDescending(r=>r.Time).ToList();
+                b.Summarize();b.Total=b.Measured;
+                b.Created=b.Rows.Last().Time.ToUnixTimeSeconds();b.Updated=b.Rows.First().Time.ToUnixTimeSeconds();
+                books[id]=b;
+            }
         }
 
         private void Seed()
@@ -545,9 +578,21 @@ namespace CodexUsageMonitor
 
         private void Smoke(bool requireFixtures)
         {
+            if(requireFixtures)
+            {
+                var previous=slots;
+                foreach(var preset in Presets)
+                {
+                    slots=preset;
+                    string caption=CapsuleText();
+                    if(string.IsNullOrEmpty(caption) || (preset.Contains(6) && (!caption.Contains("5h") || !caption.Contains("每周"))))
+                        throw new InvalidDataException("Capsule preset is missing metrics");
+                }
+                slots=previous;
+            }
             var preview = CreateCapsule();
             preview.Resources = ControlTheme();
-            Size bar = new Size(showCost ? CapsuleCostWidth : CapsuleWidth,30);
+            Size bar = new Size(BarWidth,30);
             preview.Measure(bar);
             preview.Arrange(new Rect(bar));
             preview.UpdateLayout();
@@ -725,8 +770,8 @@ namespace CodexUsageMonitor
         }
 
         private static string Num(long? value) { return value.HasValue ? value.Value.ToString("N0", Format) : "—"; }
-        private static string Money(decimal value) { return "US$" + value.ToString("0.0000##", Format); }
-        private static string Cost(decimal? value) { return value.HasValue ? Money(value.Value) : "暂无估值"; }
+        private string Money(decimal value) { return (cny?"¥":"US$") + ConvertMoney(value).ToString("0.0000##", Format); }
+        private string Cost(decimal? value) { return value.HasValue ? Money(value.Value) : "暂无估值"; }
 
 
         private static ResourceDictionary ControlTheme()
@@ -789,7 +834,7 @@ namespace CodexUsageMonitor
     <Style TargetType='{x:Type TabItem}' BasedOn='{StaticResource ControlType}'>
         <Setter Property='Padding' Value='6,0'/>
         <Setter Property='MinHeight' Value='36'/>
-        <Setter Property='Margin' Value='0,0,28,0'/>
+        <Setter Property='Margin' Value='0,0,21,0'/>
         <Setter Property='Foreground' Value='{StaticResource SubtleText}'/>
         <Setter Property='Template'>
             <Setter.Value>

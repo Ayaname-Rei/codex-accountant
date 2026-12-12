@@ -19,9 +19,13 @@ namespace CodexUsageMonitor
         internal List<UsageAttempt> Rows = new List<UsageAttempt>();
         internal List<UsageAttempt> Children = new List<UsageAttempt>();
         internal long Measured, Priced;
+        internal int Doubtful;
+        internal string ProjectKey;
+        internal IEnumerable<UsageAttempt> TaskRows { get { return Rows.Concat(Children); } }
         internal decimal? Fee;
         internal void Summarize()
         {
+            Doubtful=Rows.Count(r=>r.Uncertain);
             Measured=Rows.Sum(r=>r.Total??0);
             Priced=Rows.Where(r=>r.Price.HasValue).Sum(r=>r.Total??0);
             Fee=Rows.Any(r=>r.Price.HasValue)?Rows.Sum(r=>r.Price):null;
@@ -30,6 +34,7 @@ namespace CodexUsageMonitor
         {
             get
             {
+                if(Doubtful>0)return "待核对";
                 if (!Fee.HasValue) return Rows.Any(r=>r.Reason=="缺少单价") ? "缺少单价" : Total>0 ? "仅有总量" : "暂无明细";
                 if (Total<=0) return "未核对";
                 if (Measured>Total) return "待核对";
@@ -60,6 +65,7 @@ namespace CodexUsageMonitor
         internal static List<HistoryThread> Catalog(string root)
         {
             var items=new List<HistoryThread>();
+            var projects=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
             using(var index=new Ledger())
             {
                 if(sqlite3_open_v2(Utf8(Path.Combine(root,"state_5.sqlite")),out index.database,1,IntPtr.Zero)!=0)
@@ -73,13 +79,19 @@ namespace CodexUsageMonitor
                         string id=ConversationFocus.NormalizeThreadId(Field(values,0));
                         if(id==null) return 0;
                         string project=Field(values,5).TrimEnd('\\','/');
+                        string key;
+                        if(!projects.TryGetValue(project,out key))
+                            using(var hash=System.Security.Cryptography.SHA256.Create())
+                                projects[project]=key=BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(project.ToUpperInvariant())),0,4).Replace("-","");
                         project=project.Substring(Math.Max(project.LastIndexOf('\\'),project.LastIndexOf('/'))+1);
                         items.Add(new HistoryThread { Id=id,Title="对话 "+id.Substring(0,8),Total=IntField(values,1),Created=IntField(values,2),
-                            Updated=IntField(values,3),Archived=IntField(values,4)!=0,Project=project.Length==0?"未分组":project,Model=Field(values,6),
+                            Updated=IntField(values,3),Archived=IntField(values,4)!=0,ProjectKey=key,Project=project.Length==0?"未分组":project,Model=Field(values,6),
                             File=Field(values,7),Child=IntField(values,8)!=0,Parent=ConversationFocus.NormalizeThreadId(Field(values,9)) });
                         return 0;
                     });
             }
+            foreach(var group in items.GroupBy(t=>t.Project,StringComparer.OrdinalIgnoreCase).Where(g=>g.Select(t=>t.ProjectKey).Distinct().Count()>1))
+                foreach(var t in group)t.Project+=" · "+t.ProjectKey;
             var byId=items.ToDictionary(t=>t.Id);
             string names=Path.Combine(root,"session_index.jsonl");
             if(File.Exists(names))
@@ -182,7 +194,7 @@ namespace CodexUsageMonitor
             bool exact=kind=="token_usage_record";
             var info=Ledger.Get(record,"info") as Record;
             var usage=exact?Ledger.Get(record,"usage") as Record:Ledger.Get(info,"last_token_usage") as Record;
-            if(usage==null || (!exact && Explicit))return;
+            if(usage==null)return;
             if(exact && Code(record,"thread_id")!=null && Code(record,"thread_id")!=item.Id)return;
             long? input=Ledger.Number(usage,"input_tokens"),output=Ledger.Number(usage,"output_tokens");
             if(input==null || output==null || input+output<=0)return;
@@ -193,11 +205,11 @@ namespace CodexUsageMonitor
                 if(marker==Previous)return;
                 Previous=marker;
             }
-            else if(!Explicit){ Data.Clear(); Explicit=true; }
+            else Explicit=true;
             string response=Code(record,"response_id");
             string turn=Code(record,"turn_id")??Turn;
             var row=new Record {
-                {"origin",exact?"历史响应":"历史快照"},{"thread",item.Id},{"turn",turn},{"response",response},
+                {"snapshot",exact?0:1},{"origin",exact?"历史响应":"历史快照"},{"thread",item.Id},{"turn",turn},{"response",response},
                 {"session",Code(record,"session_id")},{"root",Code(record,"root_turn_id")},{"request",response??("offset-"+position)},
                 {"model",Code(record,"model")??Model??(string.IsNullOrEmpty(item.Model)?null:item.Model)},
                 {"effort",Code(record,"reasoning_effort")??Effort},{"tier",Code(record,"service_tier")??Tier},

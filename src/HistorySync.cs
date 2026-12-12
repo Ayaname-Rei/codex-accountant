@@ -80,12 +80,12 @@ namespace CodexUsageMonitor
             var catalog=Ledger.Catalog(root);
             var discovered=Discover(root,catalog);
             Changed=Failed=0;
-            using(var db=new Ledger(Path.Combine(home,"history-v4.sqlite")))
+            using(var db=new Ledger(Path.Combine(home,"history-v5.sqlite")))
             {
                 if(files==null)files=db.RestoreMeters();
                 foreach(var item in catalog)
                 {
-                    var responses=new HashSet<string>();
+
                     try
                     {
                         List<string> parts;
@@ -97,10 +97,10 @@ namespace CodexUsageMonitor
                             MeterFile file;
                             files.TryGetValue(key,out file);
                             var f=new FileInfo(path);
-                            string stamp=f.CreationTimeUtc.Ticks+".v4."+f.LastWriteTimeUtc.Ticks+"."+f.Length;
+                            string stamp=f.CreationTimeUtc.Ticks+".v5."+f.LastWriteTimeUtc.Ticks+"."+f.Length;
                             if(file==null || stamp!=file.Stamp)
                             {
-                                bool reset=path.EndsWith(".zst") || file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(f.CreationTimeUtc.Ticks+".v4.");
+                                bool reset=path.EndsWith(".zst") || file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(f.CreationTimeUtc.Ticks+".v5.");
                                 if(reset)file=new MeterFile();
                                 file.Append(path,item,f.Length,zstd);
                                 file.Stamp=stamp;
@@ -122,19 +122,52 @@ namespace CodexUsageMonitor
                                 }
                                 parsed[key]=list;
                             }
-                            item.Rows.AddRange(list.Where(r=>r.Response==null || responses.Add(r.Response)));
+                            item.Rows.AddRange(list);
                             if(item.Child && item.Parent==null)item.Parent=list.Select(r=>ConversationFocus.NormalizeThreadId(r.Session)).FirstOrDefault(x=>x!=null && x!=item.Id);
                         }
                     }
                     catch(NotSupportedException){item.Error="缺少 Zstandard 解码器";Failed++;}
                     catch(Exception) { item.Error="同步失败，将重试";Failed++; }
+                    item.Rows=Normalize(item.Rows);
                     item.File=null;
                 }
             }
-            string next=string.Join("|",catalog.Select(t=>t.Id+":"+t.Total+":"+t.Updated+":"+t.Title+":"+t.Archived+":"+t.Error+":"+t.Rows.Count));
+            string next=string.Join("|",catalog.Select(t=>t.Id+":"+t.Total+":"+t.Updated+":"+t.Title+":"+t.Parent+":"+t.Project+":"+t.Child+":"+t.Archived+":"+t.Error+":"+t.Rows.Count));
             if(!force && next==signature && Changed==0)return null;
             signature=next;
             return catalog.ToDictionary(t=>t.Id);
+        }
+
+        private static UsageAttempt Pending(UsageAttempt row)
+        {
+            return new UsageAttempt {Pre=row.Pre,Post=row.Post,Uncertain=true,Reason="疑似重复"};
+        }
+
+        // Keep disjoint legacy usage when a rollout changes format mid-file.
+        // A missing ID is never enough to merge two requests with different known turns.
+        internal static List<UsageAttempt> Normalize(List<UsageAttempt> rows)
+        {
+            var seen=new HashSet<string>();
+            var unique=rows.OrderBy(r=>Ledger.Number(r.Post,"snapshot")==1)
+                .Where(r=>r.Response==null || seen.Add(r.Response)).ToList();
+            var exact=unique.Where(r=>Ledger.Number(r.Post,"snapshot")!=1).ToList();
+            if(exact.Count==0 || exact.Count==unique.Count)return unique;
+            var bySize=exact.ToLookup(r=>new {r.Input,r.Output});
+            var reserved=new HashSet<UsageAttempt>();
+            foreach(var r in unique.Where(r=>Ledger.Number(r.Post,"snapshot")==1))
+            {
+                var candidates=bySize[new {r.Input,r.Output}].Where(x=>Compatible(r,x)).ToList();
+                if(candidates.Count==0)exact.Add(r);
+                else if(candidates.Count!=1 || !reserved.Add(candidates[0]))exact.Add(Pending(r));
+            }
+            return exact;
+        }
+
+        private static bool Compatible(UsageAttempt a, UsageAttempt b)
+        {
+            return (a.Response==null || b.Response==null) && (a.Turn==null || b.Turn==null || a.Turn==b.Turn)
+                && (a.Cached==null || b.Cached==null || a.Cached==b.Cached)
+                && Math.Abs((a.Time-b.Time).TotalSeconds)<15;
         }
 
         // Hooks supply precise durations and failures. A historical response with the
@@ -150,10 +183,21 @@ namespace CodexUsageMonitor
                 var book=new HistoryThread {Id=id,Title=src.Title,Total=src.Total,Child=src.Child,Project=src.Project,Parent=src.Parent,Model=src.Model,
                     Created=src.Created,Updated=src.Updated,Archived=src.Archived,Error=src.Error};
                 books[id]=book;
-                var saved=src.Rows.Where(r=>r.Response!=null).ToDictionary(r=>r.Response);
+                if(!grouped.Contains(id))
+                {
+                    book.Rows=src.Rows.OrderByDescending(r=>r.Time).ToList();
+                    book.Summarize();
+                    if(book.Error=="本机缺少历史明细" && book.Measured==book.Total && book.Total>0)book.Error=null;
+                    continue;
+                }
+                var available=src.Rows.Where(r=>!r.Uncertain).ToList();
+                var saved=available.Where(r=>r.Response!=null).ToDictionary(r=>r.Response);
+                var sizes=available.ToLookup(r=>new {r.Input,r.Output});
                 var matched=new HashSet<UsageAttempt>();
                 var seenHooks=new HashSet<string>();
-                foreach(var hook in grouped[id])
+                // Reserve all stable response IDs before attempting any time-based match.
+                foreach(var hook in grouped[id].OrderByDescending(h=>h.Response!=null && saved.ContainsKey(h.Response))
+                    .ThenBy(h=>h.Time).ThenBy(h=>Ledger.Text(h.Post??h.Pre,"request"),StringComparer.Ordinal))
                 {
                     UsageAttempt hit=null;
                     if(hook.Response!=null)
@@ -161,11 +205,13 @@ namespace CodexUsageMonitor
                         if(!seenHooks.Add(hook.Response))continue;
                         saved.TryGetValue(hook.Response,out hit);
                     }
-                    if(hit==null && hook.Post!=null && hook.Total!=null)
-                        hit=src.Rows.Where(r=>!matched.Contains(r) && (r.Response==null || hook.Response==null) &&
-                            (r.Turn==null || r.Turn==hook.Turn) && r.Input==hook.Input && r.Output==hook.Output &&
-                            Math.Abs((r.Time-hook.Time).TotalSeconds)<15).OrderBy(r=>Math.Abs((r.Time-hook.Time).TotalSeconds)).FirstOrDefault();
-                    if(hit==null) { book.Rows.Add(hook); continue; }
+                    if(hit==null && hook.Post!=null && hook.Input!=null && hook.Output!=null)
+                    {
+                        var options=sizes[new {hook.Input,hook.Output}].Where(r=>!matched.Contains(r) && Compatible(r,hook)).Take(2).ToList();
+                        if(options.Count>1){book.Rows.Add(Pending(hook));continue;}
+                        hit=options.FirstOrDefault();
+                    }
+                    if(hit==null){book.Rows.Add(hook);continue;}
                     matched.Add(hit);
                     var post=new Record(hit.Post);
                     if(hook.Post!=null)foreach(var field in hook.Post)if(field.Value!=null)post[field.Key]=field.Value;
@@ -184,8 +230,13 @@ namespace CodexUsageMonitor
             foreach(var b in books.Values.Where(b=>b.Child))
             {
                 HistoryThread parent;
-                if(b.Parent!=null && books.TryGetValue(b.Parent,out parent) && !parent.Child)
+                var visited=new HashSet<string>{b.Id};
+                var node=b;
+                while(node.Child && node.Parent!=null && visited.Add(node.Parent) && books.TryGetValue(node.Parent,out parent))
+                {
                     parent.Children.AddRange(b.Rows);
+                    node=parent;
+                }
             }
             return books;
         }

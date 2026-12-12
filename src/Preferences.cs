@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+
+namespace CodexUsageMonitor
+{
+    internal sealed partial class Monitor
+    {
+        private static readonly string[] Slots={"隐藏","Token","对话费用","次数","本轮费用","今日费用","短窗口","长窗口","重置时间","紧缺额度"};
+        private static readonly string[] Modes={"经典","费用","额度","综合"};
+        private static readonly int[][] Presets={new[]{1,2,3,0},new[]{4,2,5,0},new[]{6,7,8,0},new[]{1,2,6,7}};
+        private int[] slots=(int[])Presets[0].Clone();
+        private bool cny,redact;
+        private decimal fx=7m;
+        private decimal ConvertMoney(decimal dollars){return cny?dollars*fx:dollars;}
+        private string PriceOf(UsageAttempt r){return r.Price.HasValue?Money(r.Price.Value):r.PriceLabel;}
+        private double BarWidth {get{return slots.SequenceEqual(Presets[0])?(showCost?CapsuleCostWidth:CapsuleWidth):372;}}
+        private UsageAttempt lastRoundRequest;
+        private decimal? lastRoundAmount;
+        private string ShortCost(decimal? usd)
+        {
+            if(!usd.HasValue)return "—";
+            decimal value=ConvertMoney(usd.Value);
+            return (cny?"¥":"$")+value.ToString(Math.Abs(value)>=1?"0.00":"0.0000",Format);
+        }
+        private Brush CapsuleColor()
+        {
+            var w=ActiveWindows().FirstOrDefault();
+            return w!=null && w.Left<=limits[0]?LevelColor(w.Left):Ink;
+        }
+        private string CapsuleText()
+        {
+            var book=Book(conversation.Focus.ThreadId);
+            if(totalsDate!=Today)ResetTotals();
+            long? total=current.Tokens??(book==null?(long?)null:book.Measured);
+            bool running=book!=null && book.Rows.Take(30).Any(r=>r.Running);
+            string flag=book==null||!book.Fee.HasValue?"":book.Coverage=="待核对"||book.Priced>total?"待核对 ":
+                book.Coverage.StartsWith("部分")||book.Priced<total?"部分 ":"";
+            var parts=new List<string>();
+            var windows=ActiveWindows().ToList();
+            foreach(int slot in slots)
+            {
+                if(slot==0)continue;
+                if(slot>=6)
+                {
+                    var win=slot==6?windows.FirstOrDefault(w=>w.Id.EndsWith("/primary")):
+                        slot==7?windows.FirstOrDefault(w=>w.Id.EndsWith("/secondary")):windows.FirstOrDefault();
+                    if(win==null)
+                    {
+                        string hint=windows.Count>0?(slot==7?"长窗 —":"短窗 —"):quotaSample==null?"额度未查询":"额度待刷新";
+                        if(!parts.Contains(hint))parts.Add(hint);
+                    }
+                    else if(slot==8)parts.Add(win.Reset==0?"重置 —":Interval((win.Reset-DateTimeOffset.UtcNow.ToUnixTimeSeconds())/60d)+" 后重置");
+                    else parts.Add(win.Label+" "+win.Left.ToString("0.#",Format)+"%");
+                    continue;
+                }
+                if(slot==5){parts.Add("今日 "+ShortCost(todayFee));continue;}
+                if(book==null && !total.HasValue)
+                {
+                    if(!parts.Contains(current.State))parts.Add(current.State);
+                    continue;
+                }
+                switch(slot)
+                {
+                    case 1:parts.Add(Num(total)+" Token");break;
+                    case 2:if(showCost)parts.Add(book==null||!book.Fee.HasValue?"暂无估值":flag+"≈"+ShortCost(book.Fee));break;
+                    case 3:if(showCount && book!=null)parts.Add(book.Rows.Count+" 次");break;
+                    case 4:
+                        var recent=book==null?null:book.Rows.FirstOrDefault(r=>r.Turn!=null);
+                        if(recent!=null && recent!=lastRoundRequest)
+                        {
+                            lastRoundRequest=recent;
+                            lastRoundAmount=Estimate(book.Rows.Where(r=>r.Turn==recent.Turn).ToList());
+                        }
+                        parts.Add("本轮 "+(recent==null?"—":ShortCost(lastRoundAmount)));
+                        break;
+                }
+            }
+            return (running?"请求中  ":"")+(parts.Count==0?"用量监控":string.Join("  ·  ",parts));
+        }
+        private static TextBox Entry(string value,int width)
+        {
+            return new TextBox{Text=value,Width=width,Background=Page,Foreground=Ink,CaretBrush=Ink,BorderBrush=Track,
+                Padding=new Thickness(7,4,7,4),FontSize=13,MaxLength=30,Margin=new Thickness(0,0,8,0)};
+        }
+        private static int[] ParseList(string value,int count,int max)
+        {
+            var result=new List<int>();
+            foreach(var v in value.Split(','))
+            {
+                int n;
+                if(!int.TryParse(v.Trim(),NumberStyles.None,Format,out n) || n<0 || n>max)return null;
+                result.Add(n);
+            }
+            return result.Count==count?result.ToArray():null;
+        }
+        private static bool ValidLimits(int[] values){return values!=null && values[0]>values[1] && values[1]>values[2] && values[2]>0;}
+        private void EnsureSlot(int id)
+        {
+            if(slots.Contains(id))return;
+            int blank=Array.IndexOf(slots,0);
+            slots[blank<0?3:blank]=id;
+        }
+        private void ReadOptions(string[] lines)
+        {
+            autoQuota=lines.Contains("autoQuota=on");
+            notifyQuota=lines.Contains("notify=on");
+            redact=lines.Contains("redact=on");
+            foreach(string line in lines)
+            {
+                if(line.StartsWith("fx="))
+                {
+                    decimal rate;
+                    if(decimal.TryParse(line.Substring(3),NumberStyles.AllowDecimalPoint,Format,out rate)&&rate>0&&rate<=1000)fx=rate;
+                }
+                if(line.StartsWith("slots="))
+                {
+                    var list=ParseList(line.Substring(6),4,Slots.Length-1);
+                    if(list!=null && list.Any(v=>v>0))slots=list;
+                }
+                if(line.StartsWith("limits="))
+                {
+                    var list=ParseList(line.Substring(7),3,99);
+                    if(ValidLimits(list))limits=list;
+                }
+            }
+            cny=lines.Contains("currency=CNY");
+        }
+        private void SaveOptions()
+        {
+            if(capsule!=null)capsule.Width=BarWidth;
+            try
+            {
+                var path=Path.Combine(home,"display.txt");
+                File.WriteAllLines(path+".pending",new[]{showCost?"cost=on":"cost=off",hover?"hover=on":"hover=off",showCount?"count=on":"count=off",
+                    autoQuota?"autoQuota=on":"autoQuota=off",notifyQuota?"notify=on":"notify=off",redact?"redact=on":"redact=off",
+                    "limits="+string.Join(",",limits),"slots="+string.Join(",",slots),"fx="+fx.ToString(Format),cny?"currency=CNY":"currency=USD"});
+                if(File.Exists(path))File.Replace(path+".pending",path,null);else File.Move(path+".pending",path);
+                preferenceError=null;
+            }
+            catch(Exception){preferenceError="无法保存偏好，本次设置仅在运行期间生效。";}
+            Refresh();
+        }
+        private FrameworkElement OptionControls()
+        {
+            var body=new StackPanel();
+            body.Children.Add(Pair(Strong("胶囊指标  /  从左到右",14,Ink),
+                Segments(Modes,Array.FindIndex(Presets,p=>p.SequenceEqual(slots)),i=>{
+                    slots=(int[])Presets[i].Clone();showCost=slots.Contains(2);showCount=slots.Contains(3);SaveOptions();})));
+            var picker=Horizontal();
+            for(int i=0;i<4;i++)
+            {
+                int index=i;
+                picker.Children.Add(MenuChoice((index+1)+"  "+Slots[slots[index]],Slots,v=>{
+                    int choice=Array.IndexOf(Slots,v);
+                    int existing=Array.IndexOf(slots,choice);
+                    if(choice!=0 && existing>=0)slots[existing]=slots[index];
+                    slots[index]=choice;
+                    if(slots.All(x=>x==0))slots[0]=1;
+                    showCost=slots.Contains(2);showCount=slots.Contains(3);
+                    SaveOptions();}));
+            }
+            body.Children.Add(Pair(picker,Toggle("导出时脱敏",redact,b=>redact=b),10));
+            var settings=Horizontal();
+            settings.Children.Add(Segments(new[]{"USD","CNY"},cny?1:0,i=>{cny=i==1;SaveOptions();}));
+            settings.Children.Add(Text("    1 USD ≈ ",12,Muted));
+            var rate=Entry(fx.ToString(Format),70);
+            var levels=Entry(string.Join(",",limits),100);
+            settings.Children.Add(rate);
+            settings.Children.Add(Text(" CNY       额度阈值 %   ",12,Muted));
+            settings.Children.Add(levels);
+            var apply=Action("保存设置",true);
+            var status=Note("汇率为手动参考值。API 估值可换算，官方用量与报表保留原币种。",Muted);
+            apply.Click+=(s,e)=>{
+                decimal f;
+                var values=ParseList(levels.Text,3,99);
+                if(!ValidLimits(values)||!decimal.TryParse(rate.Text,NumberStyles.AllowDecimalPoint,Format,out f)||f<=0||f>1000)
+                {status.Text="请输入正数汇率及三个递减的整数阈值，例如 30,15,5。";status.Foreground=Warm;return;}
+                limits=values;fx=f;SaveOptions();status.Text="设置已保存";
+            };
+            body.Children.Add(Pair(settings,apply,10));body.Children.Add(status);
+            var card=Card(body);card.Margin=new Thickness(0,10,0,0);return card;
+        }
+    }
+}

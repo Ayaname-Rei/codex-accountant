@@ -13,11 +13,17 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
 if ($root.Length -lt 4 -or $root -match '[\r\n%]') { throw 'Choose a dedicated installation folder.' }
 $appRoot = Join-Path $root 'App'
-$version = '0.4.0'
+$version = '0.5.0'
 $app = Join-Path $appRoot $version
 $data = Join-Path $root 'Data'
-$previous = Join-Path $appRoot '0.2.0'
-if ((Test-Path -LiteralPath (Join-Path $appRoot '0.3.0\UsageHook.exe')) -and !(Test-Path -LiteralPath (Join-Path $previous 'UsageHook.exe'))) { $previous = Join-Path $appRoot '0.3.0' }
+$previous = $app
+foreach ($candidate in '0.5.0','0.4.0','0.3.0','0.2.0') {
+    $dir = Join-Path $appRoot $candidate
+    if ((Test-Path -LiteralPath (Join-Path $dir 'UsageHook.exe')) -and (Test-Path -LiteralPath (Join-Path $dir 'CodexUsageMonitor.exe'))) {
+        $previous = $dir
+        break
+    }
+}
 $previousExe = Join-Path $previous 'CodexUsageMonitor.exe'
 $legacyExe = Join-Path $appRoot 'CodexUsageMonitor.exe'
 
@@ -48,12 +54,12 @@ if ($CompanionOnly) {
     $hook = Join-Path $previous 'UsageHook.exe'
     if (!(Test-Path -LiteralPath $previousExe -PathType Leaf) -or !(Test-Path -LiteralPath $hook -PathType Leaf) -or
         !(Test-Path -LiteralPath (Join-Path $data 'usage.sqlite') -PathType Leaf)) {
-        throw 'No existing 0.2.0 installation was found for a companion-only update.'
+        throw 'No existing compatible installation was found for a companion-only update.'
     }
     $original = (Get-FileHash -LiteralPath $previousExe -Algorithm SHA256).Hash
     $incoming = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'CodexUsageMonitor.exe') -Algorithm SHA256).Hash
     if ($original -ne $incoming) {
-        $stage = "$previousExe.0.4.0.pending"
+        $stage = "$previousExe.0.5.0.pending"
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CodexUsageMonitor.exe') -Destination $stage -Force
         Stop-PreviousMonitor @($previousExe)
         [IO.File]::Replace($stage, $previousExe, "$previousExe.$($original.Substring(0,12)).bak")
@@ -62,8 +68,8 @@ if ($CompanionOnly) {
     $priceSource = Join-Path $PSScriptRoot 'prices.json'
     $priceHash = (Get-FileHash -LiteralPath $prices).Hash
     if ($priceHash -ne (Get-FileHash -LiteralPath $priceSource).Hash) {
-        Copy-Item -LiteralPath $priceSource -Destination "$prices.0.4.0.pending" -Force
-        [IO.File]::Replace("$prices.0.4.0.pending",$prices,"$prices.$($priceHash.Substring(0,12)).bak")
+        Copy-Item -LiteralPath $priceSource -Destination "$prices.0.5.0.pending" -Force
+        [IO.File]::Replace("$prices.0.5.0.pending",$prices,"$prices.$($priceHash.Substring(0,12)).bak")
     }
     Save-IndexRoot
     if ($Start) {

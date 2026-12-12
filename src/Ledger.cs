@@ -136,23 +136,32 @@ namespace CodexUsageMonitor
             return Text(data, "thread") + "|" + turn + "|" + req + "|" + attempt.Value;
         }
 
+        // telemetry is append-only. A late Post replaces its Pre-only view without
+        // re-parsing or repricing the entire ledger during every desktop tick.
+        private long lastRow;
+        private Prices loadedPrices;
+        private readonly Dictionary<string,UsageAttempt> attemptCache=new Dictionary<string,UsageAttempt>();
         internal List<UsageAttempt> Attempts(Prices prices)
         {
-            var result = new Dictionary<string, UsageAttempt>();
-            Execute("SELECT record FROM telemetry ORDER BY utc;", delegate(IntPtr state, int columns, IntPtr values, IntPtr names) {
-                var data = Json.DeserializeObject(ReadUtf8(Marshal.ReadIntPtr(values))) as Dictionary<string, object>;
-                var name = Text(data, "event");
-                if (name != "PreModelRequest" && name != "PostModelRequest") return 0;
-                var key = AttemptKey(data);
-                if (key == null) return 0;
-                UsageAttempt item;
-                if (!result.TryGetValue(key, out item)) result[key] = item = new UsageAttempt();
-                if (name == "PreModelRequest") item.Pre = data;
-                if (name == "PostModelRequest") item.Post = data;
+            if(loadedPrices!=prices){attemptCache.Clear();lastRow=0;loadedPrices=prices;}
+            long through=lastRow;
+            Execute("SELECT rowid,record FROM telemetry WHERE rowid>"+lastRow.ToString(CultureInfo.InvariantCulture)+" ORDER BY rowid;",
+                delegate(IntPtr state,int columns,IntPtr values,IntPtr names){
+                through=IntField(values,0);
+                var data=Json.DeserializeObject(Field(values,1)) as Dictionary<string,object>;
+                var name=Text(data,"event");
+                if(name!="PreModelRequest" && name!="PostModelRequest")return 0;
+                var key=AttemptKey(data);
+                if(key==null)return 0;
+                UsageAttempt old;
+                if(!attemptCache.TryGetValue(key,out old))old=new UsageAttempt();
+                var item=new UsageAttempt{Pre=name=="PreModelRequest"?data:old.Pre,Post=name=="PostModelRequest"?data:old.Post};
+                item.Price=prices.Cost(item);
+                attemptCache[key]=item;
                 return 0;
             });
-            foreach (var item in result.Values) item.Price = prices.Cost(item);
-            return result.Values.OrderByDescending(item => item.Time).ToList();
+            lastRow=through;
+            return attemptCache.Values.OrderByDescending(item=>item.Time).ToList();
         }
 
         internal Dictionary<string, object> RecentConversation()
@@ -172,6 +181,11 @@ namespace CodexUsageMonitor
     {
         internal Dictionary<string, object> Pre, Post;
         internal decimal? Price;
+        internal bool Uncertain;
+        internal long Written { get { return Ledger.Number(Post,"cacheWrite")??0; } }
+        internal long? Ordinary { get { return Input-Cached-Written; } }
+        internal bool ValidSplit { get { return Ordinary>=0 && Cached>=0 && Written>=0 && Output>=0; } }
+        internal decimal NetSaved;
         internal decimal InputPrice, CachedPrice, OutputPrice, WritePrice, Saved;
         internal string Turn { get { return Ledger.Text(Post ?? Pre,"turn"); } }
         internal string Response { get { return Ledger.Text(Post ?? Pre,"response"); } }
@@ -189,7 +203,7 @@ namespace CodexUsageMonitor
         internal long? Input { get { return Ledger.Number(Post, "input"); } }
         internal long? Cached { get { return Ledger.Number(Post, "cached"); } }
         internal long? Output { get { return Ledger.Number(Post, "output"); } }
-        internal long? Total { get { return Input.HasValue && Output.HasValue ? Input + Output : Ledger.Number(Post, "total"); } }
+        internal long? Total { get { return Uncertain?null:Input.HasValue && Output.HasValue ? Input + Output : Ledger.Number(Post, "total"); } }
         internal long? Reasoning { get { return Ledger.Number(Post, "reasoning"); } }
         private DateTimeOffset? time;
         internal DateTimeOffset Time { get { if (!time.HasValue) time=DateTimeOffset.ParseExact(Ledger.Text(Post ?? Pre, "utc"), "o", CultureInfo.InvariantCulture); return time.Value; } }
@@ -248,7 +262,8 @@ namespace CodexUsageMonitor
         internal decimal? Cost(UsageAttempt item)
         {
             if (!item.Input.HasValue || !item.Output.HasValue || !item.Cached.HasValue || item.Cached > item.Input) return null;
-            long write = Ledger.Number(item.Post, "cacheWrite") ?? 0;
+            long write = item.Written;
+            if(!item.ValidSplit) return null;
             if (item.Cached + write > item.Input) return null;
             item.Reason = "缺少单价";
             var rates = Ledger.Get(models, item.Model) as Dictionary<string, object>;
@@ -270,6 +285,7 @@ namespace CodexUsageMonitor
             item.OutputPrice=item.Output.Value*outputRate.Value/1000000m;
             item.WritePrice=write*(writeRate??0)/1000000m;
             item.Saved=item.Cached.Value*inputRate.Value/1000000m-item.CachedPrice;
+            item.NetSaved=item.Saved+write*inputRate.Value/1000000m-item.WritePrice;
             item.Reason=null;
             return item.InputPrice+item.CachedPrice+item.OutputPrice+item.WritePrice;
         }
