@@ -105,19 +105,27 @@ namespace CodexUsageMonitor
                 GetWindowRect(window, out rect);
         }
 
-        internal static bool Place(Window capsule, IntPtr target, bool topmost,int extraLeft=0)
+        internal static bool Place(Window capsule, IntPtr target, bool topmost,int extraLeft=0,Func<double,double> fit=null)
         {
             Rect frame;
             if (!Bounds(target, out frame)) return false;
             var monitor = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
             if (!GetMonitorInfo(MonitorFromWindow(target, 2), ref monitor)) return false;
             double scale = Math.Max(96, (int)GetDpiForWindow(target)) / 96.0;
+            int right=Math.Min(frame.Right,monitor.Work.Right)-(int)Math.Ceiling((212+extraLeft)*scale);
+            int left=Math.Max(frame.Left,monitor.Work.Left)+(int)Math.Ceiling(305*scale);
+            if(fit!=null)
+            {
+                double wanted=fit(Math.Floor((right-left)/scale));
+                if(wanted<=0)return false;
+                if(capsule.Width!=wanted)capsule.Width=wanted;
+            }
             int width = (int)Math.Ceiling(capsule.Width * scale);
             int height = (int)Math.Ceiling(capsule.Height * scale);
-            int x = Math.Min(frame.Right, monitor.Work.Right) - (int)((212+extraLeft) * scale) - width;
+            int x=right-width;
             int y = Math.Max(frame.Top, monitor.Work.Top) + (int)(5 * scale);
             // Keep rendered controls and window chrome clear. Narrow windows use the tray.
-            if (x < Math.Max(frame.Left, monitor.Work.Left) + (int)(305 * scale)) return false;
+            if(x<left)return false;
             if (y + height > Math.Min(frame.Bottom, monitor.Work.Bottom)) return false;
             IntPtr handle = new WindowInteropHelper(capsule).EnsureHandle();
             return SetWindowPos(handle, new IntPtr(topmost ? -1 : -2), x, y, width, height, 0x0010 | 0x0200);

@@ -109,7 +109,7 @@ namespace CodexUsageMonitor
                 return v;
             }
             string status=fromDisk?"上次运行快照 · 账户未核对":!UsableQuota?"快照过期或不可用":"已更新";
-            v.Children.Add(Note(status+"   "+quotaSample.At.ToOffset(DisplayZone).ToString("MM-dd HH:mm",Format),UsableQuota?Muted:Warm));
+            v.Children.Add(Note(status+"   ·   上次刷新 "+quotaSample.At.ToOffset(DisplayZone).ToString("MM-dd HH:mm",Format),UsableQuota?Muted:Warm));
             foreach(var w in quotaSample.Windows.OrderBy(w=>w.Left).Take(compact?2:int.MaxValue))
             {
                 bool valid=UsableQuota && !w.Expired(now);
@@ -125,7 +125,7 @@ namespace CodexUsageMonitor
                     string reset=w.Reset==0?"重置时间未知":w.Expired(now)?"已到重置时间，等待刷新":
                         Interval(remaining)+" 后重置    ·    "+DateTimeOffset.FromUnixTimeSeconds(w.Reset).ToOffset(DisplayZone).ToString("MM-dd HH:mm",Format);
                     var speed=valid?quotaTrend.Speed(w,now):null;
-                    string forecast="暂无足够的连续样本";
+                    string forecast="耗尽时间待测";
                     if(valid && w.Left==0)forecast="当前窗口已用尽";
                     else if(speed.HasValue)
                     {
@@ -134,10 +134,14 @@ namespace CodexUsageMonitor
                             (mins>=remaining?"预计可用至重置":"预计 "+Interval(mins)+" 后耗尽");
                     }
                     body.Children.Add(Pair(Text(reset,12,Muted),Text(valid?forecast:"预测已暂停",12,color),6));
-                    AddWindowValue(body,w,now);
+                    AddWindowValue(body,w,now,false);
                     var card=Card(body);card.Margin=new Thickness(0,6,0,4);v.Children.Add(card);
                 }
-                else v.Children.Add(body);
+                else
+                {
+                    if(valid)AddWindowValue(body,w,now,true);
+                    v.Children.Add(body);
+                }
             }
             return v;
         }
@@ -150,8 +154,10 @@ namespace CodexUsageMonitor
             options.Children.Add(Toggle("低额度桌面提醒",notifyQuota,b=>notifyQuota=b));
             v.Children.Add(Pair(options,Text("剩余阈值   "+string.Join(" / ",limits)+" %",12,Muted)));
             v.Children.Add(QuotaView(false));
-            v.Children.Add(Note("API 等值按本机同期 Codex 估值 ÷ 已用比例推算，两个窗口共享请求，金额不可相加。假设本机同一账户、模型组合稳定。其他设备、切换账户或缺失历史会影响结果。仅供参考，不能兑换或用于结算。",Muted));
-            v.Children.Add(Note("耗尽预测依据最近一小时内同一账户、同一重置周期的额度变化。至少需要 3 个样本、跨度 10 分钟且用量上升。账户无法确认时暂停预测。",Muted));
+            v.Children.Add(Note("API 等值按本机历史价费用 ÷ 同期消耗比例估算，随刷新和补价更新。跨设备或缺价会影响结果。两个窗口不可相加。",Muted));
+            if(UsableQuota && string.IsNullOrEmpty(quotaSample.Owner))
+                v.Children.Add(Note("账户未核实，按本机同一账户粗估。多账户混用会影响金额，暂不预测耗尽时间。",Warm));
+            else v.Children.Add(Note("耗尽时间单独预测，要求最近一小时内同账户同周期至少 3 次连续采样、跨度 10 分钟且用量上升。",Muted));
             v.Children.Add(Note("提醒在刷新时检查。可在控制中心调整阈值。",Muted));
             return v;
         }

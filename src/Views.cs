@@ -200,7 +200,9 @@ namespace CodexUsageMonitor
             stream.Children.Add(Pair(Strong("对话核对",14,Ink),official));
             string message;
             stream.Children.Add(Note(book!=null && officialBills.TryGetValue(book.Id,out message)?message:"官方用量单独显示，不叠加到 API 估值。",Muted));
-            stream.Children.Add(Note("生成速度、首字延迟和上下文暂无同源数据。",Muted));
+            var focusPerf=PrimaryRow(book);
+            stream.Children.Add(Pair(Note("最近主请求   ·   "+string.Join("     ",PerformanceText(focusPerf,false)),Mint),
+                Link("性能时间线",()=>Inspect(2)),7));
             official.Click+=async (sender,e)=>{
                 if(readingOfficial || book==null)return;
                 readingOfficial=true;
@@ -502,12 +504,6 @@ namespace CodexUsageMonitor
             title.Children.Add(Toggle("显示对话费用",showCost,b=>{showCost=b;if(b)EnsureSlot(2); }));
             title.Children.Add(Toggle("显示模型调用次数",showCount,b=>{showCount=b;if(b)EnsureSlot(3); }));
             title.Children.Add(Toggle("悬停时预览面板",hover,b=>hover=b));
-            var demoBar=Horizontal();
-            demoBar.Children.Add(Pulse(16,Accent));
-            demoBar.Children.Add(Text("   "+CapsuleText(),12,Ink));
-            title.Children.Add(new Border { Child=demoBar,CornerRadius=new CornerRadius(15),BorderThickness=new Thickness(1),
-                BorderBrush=Brush("#394B68"),Background=CapsuleBackground(false),Padding=new Thickness(11,5,11,5),
-                Margin=new Thickness(0,12,0,2),HorizontalAlignment=HorizontalAlignment.Left });
             var follow=Section("自动跟随对话");
             if(bound!=null)follow.Children.Add(Link("解除手动绑定",()=>Bind(null)));
             follow.Children.Add(Text(conversation.Focus.ThreadId==null ? current.State : "已匹配当前对话",14,conversation.Focus.ThreadId==null ? Warm : Mint));

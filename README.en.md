@@ -6,12 +6,18 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 ![Overview with synthetic usage data](docs/images/panel-1.png)
 
+[v0.8.0.2](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/v0.8.0.2) is the second revision of 0.8.0. The ZIP retains the 0.8.0 filename and contains monitor executable version 0.8.0.2.
+
+## Response performance in 0.8.0
+
+The capsule stays 30 DIP high. Four existing positions remain configurable. A single fifth field shows output tokens per elapsed request second after completion and, when available, approximate time to the first visible assistant text. The latter includes rendering and sampling delay. Foreground observation uses Windows UI Automation to check whether an assistant text fragment grows. Only a request digest and latency are stored. Visibility and observation can be switched off separately in 控制中心. Unsupported or ambiguous requests show a dash. No instantaneous token rate is inferred from characters.
+
 ## Install
 
 Use Windows x64 with the packaged Codex desktop app, .NET Framework 4.8 and PowerShell 7. Optional `zstd.exe` support lets the importer read compressed history. Make sure it is available before installing.
 
-1. Use `./Package.ps1` to generate the 0.7.0 ZIP and checksum in `dist/`, or select an available published release. The binaries are unsigned. Compare the output of `Get-FileHash .\CodexUsageMonitor-0.7.0-windows-x64.zip -Algorithm SHA256` with the checksum and review [the installer](packaging/Install.ps1).
-2. Extract the ZIP. Open PowerShell 7 in the extracted directory and run `./Install.ps1 -Start`. For an existing 0.2.0, 0.3.0, 0.4.0, 0.5.0 or 0.6.0 installation, use `./Install.ps1 -CompanionOnly -Start` to keep the existing hook.
+1. Use `./Package.ps1` to generate the 0.8.0 ZIP and checksum in `dist/`, or select an available published release. The binaries are unsigned. Compare the output of `Get-FileHash .\CodexUsageMonitor-0.8.0-windows-x64.zip -Algorithm SHA256` with the checksum and review [the installer](packaging/Install.ps1).
+2. Extract the ZIP. Open PowerShell 7 in the extracted directory and run `./Install.ps1 -Start`. For an existing 0.2.0, 0.3.0, 0.4.0, 0.5.0, 0.6.0, 0.7.0 or earlier 0.8.0 installation, use `./Install.ps1 -CompanionOnly -Start` to keep the existing hook.
 3. Review the local plugin **Codex 用量监控** in Codex’s hook settings. Reopen a named chat. Hover over the capsule to preview, click to interact and press Esc to dismiss. If two chats have the same title, rename one to resume matching.
 
 For a synthetic preview without registering the plugin, run this from the extracted directory.
@@ -23,7 +29,7 @@ For a synthetic preview without registering the plugin, run this from the extrac
 ## Reading a bill
 
 - **全局总览** groups requests by completion date across all projects. Open rankings and chart columns to inspect matching requests.
-- **额度中心** shows multiple quota windows. Optional four-minute refresh uses Codex to query limits and account identity. Low-quota alerts are opt-in. The 5-hour and weekly cards estimate API-equivalent capacity and remaining value from local Codex costs and observed consumption. The windows overlap. Do not add their values. Estimates assume a stable model mix and a single account on this machine. They carry no cash value.
+- **额度中心** shows multiple quota windows. Optional four-minute refresh uses Codex to query limits and account identity. Low-quota alerts are opt-in. The 5-hour and weekly cards estimate API-equivalent capacity and remaining value from local Codex costs and observed consumption. One fresh snapshot with positive usage and priced requests is enough. Estimates update with each refresh and price correction. When a live refresh lacks account identity, the cards label estimates as local only, assume a single account, and pause exhaustion forecasts. Partial coverage may understate capacity. At zero usage after a normal reset, a recent same-account estimate may appear as a previous-window reference. The windows overlap. Do not add their values. Estimates assume a stable model mix and a single account on this machine. They carry no cash value.
 - **对话总览** shows the active conversation. **用量分析** groups usage by model, agent, reasoning effort or time. Dates default to UTC+08:00.
 - **调用明细** breaks down requests and turns. Linked subagent requests are shown separately and may increase the row count.
 - **历史对话** searches by title or ID and filters by project, activity and archive status. Export CSV, five-sheet XLSX, Markdown or HTML from the overview or history pages.

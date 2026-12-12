@@ -15,6 +15,44 @@ namespace CodexUsageMonitor
                 {"model","demo-pro"},{"input",120000},{"cached",0},{"output",12000}},
                 Price=cost,Reason=cost.HasValue?null:"缺少单价"};
         }
+        private void CheckLocalOnlyQuota()
+        {
+            var now=DateTimeOffset.UtcNow;
+            var five=new QuotaWindow{Id="codex/primary",Minutes=300,Reset=now.AddHours(4).ToUnixTimeSeconds(),Used=48};
+            var week=new QuotaWindow{Id="codex/secondary",Minutes=10080,Reset=now.AddDays(6).ToUnixTimeSeconds(),Used=10};
+            historyReady=true;
+            all=new List<UsageAttempt>{DemoCost("a",now.AddMinutes(-15),12m),DemoCost("b",now.AddHours(-2),8m),
+                DemoCost("unknown",now.AddMinutes(-10),null)};
+            int step=0;
+            foreach(string owner in new string[]{null,null,"A",null,"A",null,"B"})
+            {
+                quotaSample=new QuotaSample{At=now.AddMinutes(step++*4),Owner=owner};
+                quotaSample.Windows.Add(five);quotaSample.Windows.Add(week);quotaTrend.Add(quotaSample);
+                var h=EstimateWindow(five,quotaSample.At);var w=EstimateWindow(week,quotaSample.At);
+                if(owner=="B")
+                {
+                    Expect(!h.Capacity.HasValue && !w.Capacity.HasValue,"detected switch despite missing identity in between");
+                    continue;
+                }
+                Expect(h.LocalOnly==(owner==null) && h.Capacity==25 && h.Remaining==13 && w.Remaining==180 &&
+                    w.Partial && w.LocalOnly==h.LocalOnly,"fresh limits without identity and same-account recovery");
+                if(owner!=null)continue;
+                Expect(quotaTrend.Speed(five,quotaSample.At)==null && quotaTrend.Period(week)==null,"local only cannot feed forecast");
+                foreach(var window in quotaSample.Windows)
+                {
+                    var body=new System.Windows.Controls.StackPanel();
+                    AddWindowValue(body,window,quotaSample.At,false);
+                    var line=body.Children.OfType<System.Windows.Controls.DockPanel>().Single();
+                    Expect(line.Children.OfType<System.Windows.Controls.TextBlock>().Count(t=>t.Text.Contains("约"))==2 &&
+                        body.Children.OfType<System.Windows.Controls.TextBlock>().Any(t=>t.Text.Contains("账户未核实")),"both amounts and notice on card");
+                    AddWindowValue(body,window,quotaSample.At,true);
+                    Expect(body.Children.OfType<System.Windows.Controls.TextBlock>().Any(t=>t.Text.Contains("API 剩余约")),"compact local estimate");
+                }
+                fromDisk=true;Expect(!EstimateWindow(five,quotaSample.At).Capacity.HasValue,"no disk fallback");fromDisk=false;
+                Expect(!EstimateWindow(week,quotaSample.At.AddMinutes(6)).Capacity.HasValue,"no stale fallback");
+            }
+            Console.WriteLine("PASS missing identity: fresh 5h + week amounts on both views, identity recovery, switch isolation");
+        }
         private void CheckQuotaValues()
         {
             var now=new DateTimeOffset(2026,12,12,6,0,0,TimeSpan.Zero);
@@ -30,13 +68,58 @@ namespace CodexUsageMonitor
             var h=EstimateWindow(five,now);var w=EstimateWindow(week,now);
             Expect(h.Capacity==20m && h.Remaining==15m && w.Capacity==50m && w.Remaining==30m,"independent 5h / week API values and time bounds");
             Expect(EstimateWindow(five,now.AddMinutes(6)).Capacity==null,"stale quota");
-            prices.Current=true;Expect(EstimateWindow(week,now).Capacity==null,"global trial excluded");prices.Current=false;
+            quotaFailed=true;Expect(EstimateWindow(week,now).Capacity==null,"failed refresh");quotaFailed=false;
+            var foreign=new QuotaWindow{Id="other/primary",Minutes=300,Reset=five.Reset,Used=25};
+            sample.Windows.Add(foreign);
+            Expect(EstimateWindow(foreign,now).Capacity==null && EstimateWindow(five,now).Capacity==20,"separate quota pools");
+            sample.Windows.Remove(foreign);
+            var actual=DemoCost("a",now.AddMinutes(-20),500);
+            actual.Post["model"]="gpt-6-sol";
+            all.Add(actual);
+            prices.Current=true;
+            var historical=EstimateWindow(five,now);
+            Expect(historical.Cost>0 && historical.Cost<500 && actual.Price==500 && actual.Basis==null,"use historical prices without modifying a trial");
+            prices.Current=false;all.Remove(actual);
             fromDisk=true;Expect(!EstimateWindow(week,now).Capacity.HasValue,"unverified disk");fromDisk=false;
             five.Used=0;Expect(EstimateWindow(five,now).Capacity==null,"zero use");
             five.Used=100;Expect(EstimateWindow(five,now).Remaining==0,"exhausted");five.Used=25;
             var missing=DemoCost("missing",now.AddMinutes(-40),null);
-            all.Add(missing);Expect(EstimateWindow(five,now).Capacity==null,"partial pricing");
-            missing.Uncertain=true;Expect(EstimateWindow(five,now).Capacity==null,"unresolved record");
+            all.Add(missing);
+            var unpriced=QuotaValue.Measure(new[]{missing},now.AddHours(-1),now,5,95,false,null);
+            Expect(unpriced.Capacity==null && unpriced.Missing==1,"no fabricated price");
+            var initial=EstimateWindow(five,now);
+            Expect(initial.Capacity==20 && initial.Partial && initial.Count==2 && initial.Missing==1 &&
+                initial.Samples==1 && EstimateWindow(week,now).Remaining==30,"initial estimate with an unpriced model");
+            missing.Price=100m;missing.Uncertain=true;
+            Expect(EstimateWindow(five,now).Capacity==20,"exclude uncertain even with a price");
+            missing.Uncertain=false;missing.Price=1m;
+            Expect(EstimateWindow(five,now).Capacity==24 && !EstimateWindow(five,now).Partial,"late pricing updates the cycle");
+            historyReady=false;
+            Expect(EstimateWindow(week,now).Partial && EstimateWindow(week,now).Capacity==52.5m,"existing rows while syncing");
+            historyReady=true;
+            books["gap"]=new HistoryThread{Id="gap",Error="retry",Updated=now.ToUnixTimeSeconds()};
+            Expect(EstimateWindow(five,now).Partial && EstimateWindow(five,now).Remaining==18,"gap does not erase estimate");
+            books.Remove("gap");
+            five.Used=.5;
+            Expect(EstimateWindow(five,now).Capacity==1200,"fractional percent");five.Used=25;
+            var next=new QuotaSample{At=now.AddMinutes(4),Owner=sample.Owner};
+            var nextFive=new QuotaWindow{Id=five.Id,Minutes=300,Reset=five.Reset,Used=30};
+            var nextWeek=new QuotaWindow{Id=week.Id,Minutes=10080,Reset=week.Reset,Used=42};
+            next.Windows.Add(nextFive);next.Windows.Add(nextWeek);
+            all.RemoveAll(r=>r.Thread=="future");
+            all.Add(DemoCost("a",now.AddMinutes(2),3m));
+            quotaSample=next;quotaTrend.Add(next);
+            var update=EstimateWindow(nextFive,next.At);
+            Expect(update.Cost==9 && update.Capacity==30 && update.Remaining==21 && update.Samples==2 &&
+                EstimateWindow(nextWeek,next.At).Cost==24 && EstimateWindow(nextFive,next.At).Cost==9 &&
+                quotaTrend.Speed(nextFive,next.At)==null,"second snapshot updates both windows once before forecast");
+            var rollover=new QuotaSample{At=now.AddHours(2),Owner=next.Owner};
+            var fresh=new QuotaWindow{Id=five.Id,Minutes=300,Reset=now.AddHours(7).ToUnixTimeSeconds(),Used=0};
+            rollover.Windows.Add(fresh);
+            var lower=new QuotaSample{At=now.AddMinutes(5),Owner=sample.Owner};
+            var rollback=new QuotaWindow{Id=five.Id,Minutes=300,Reset=five.Reset,Used=1};
+            lower.Windows.Add(rollback);quotaTrend.Add(lower);quotaSample=lower;
+            Expect(!EstimateWindow(rollback,lower.At).Capacity.HasValue,"same-window decrease cannot reuse prior costs");
             for(int i=1;i<=3;i++)
             {
                 quotaSample=new QuotaSample{At=now.AddMinutes(6*i),Owner="different"};
@@ -55,8 +138,34 @@ namespace CodexUsageMonitor
             quotaSample.Windows.Add(reset);quotaTrend.Add(quotaSample);
             Expect(EstimateWindow(reset,quotaSample.At).Capacity==null,"no old window carryover");
             quotaSample.Owner=null;
-            Expect(!EstimateWindow(reset,quotaSample.At).Capacity.HasValue,"missing owner");
-            Console.WriteLine("PASS 5h and weekly API equivalents, exclusions, account change, reset and fallback");
+            Expect(!EstimateWindow(reset,quotaSample.At).Capacity.HasValue,"missing owner after abnormal reset");
+            quotaSample=rollover;quotaTrend.Add(rollover);
+            Expect(EstimateWindow(fresh,rollover.At).Capacity==null,"no previous reference across accounts");
+            all.Add(DemoCost("a",rollover.At.AddMinutes(10),2));
+            var active=new QuotaSample{At=rollover.At.AddMinutes(90),Owner=rollover.Owner};
+            var recharge=new QuotaWindow{Id=fresh.Id,Minutes=300,Reset=fresh.Reset,Used=10};
+            active.Windows.Add(recharge);quotaTrend.Add(active);quotaSample=active;
+            Expect(EstimateWindow(recharge,active.At).Capacity==20,"stable interval beyond forecast retention");
+            var clean=new QuotaSample{At=now.AddHours(7),Owner=active.Owner};
+            var zero=new QuotaWindow{Id=fresh.Id,Minutes=300,Reset=now.AddHours(12).ToUnixTimeSeconds(),Used=0};
+            clean.Windows.Add(zero);quotaTrend.Add(clean);quotaSample=clean;
+            Expect(!EstimateWindow(zero,clean.At).Capacity.HasValue,"no reference when prior period included account switch");
+            var measured=new QuotaSample{At=clean.At.AddHours(1),Owner=clean.Owner};
+            var measuredWin=new QuotaWindow{Id=zero.Id,Minutes=300,Reset=zero.Reset,Used=20};
+            measured.Windows.Add(measuredWin);quotaTrend.Add(measured);
+            all.Add(DemoCost("a",clean.At.AddMinutes(5),5));
+            var another=new QuotaSample{At=now.AddHours(12),Owner=clean.Owner};
+            var empty=new QuotaWindow{Id=zero.Id,Minutes=300,Reset=now.AddHours(17).ToUnixTimeSeconds(),Used=0};
+            another.Windows.Add(empty);quotaTrend.Add(another);quotaSample=another;
+            var reference=EstimateWindow(empty,another.At);
+            Expect(reference.Previous && reference.Remaining==25,"same-account zero uses last real cycle");
+            var positive=new QuotaSample{At=another.At.AddMinutes(4),Owner=another.Owner};
+            var first=new QuotaWindow{Id=zero.Id,Minutes=300,Reset=empty.Reset,Used=2};
+            positive.Windows.Add(first);quotaTrend.Add(positive);quotaSample=positive;
+            all.Add(DemoCost("a",another.At.AddMinutes(1),.3m));
+            var after=EstimateWindow(first,positive.At);
+            Expect(!after.Previous && after.Capacity==15 && after.Remaining==14.7m,"own costs replace prior cycle");
+            Console.WriteLine("PASS 5h / week partial pricing, cumulative updates, coverage, isolation and clean reset");
         }
         private void CheckReview()
         {

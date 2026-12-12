@@ -179,6 +179,7 @@ namespace CodexUsageMonitor
         }
         private void Timeline(StackPanel v,HistoryThread b)
         {
+            ResponseSummary(v,b);
             var rows=b.TaskRows.Where(x=>x.Post!=null && !x.Uncertain).OrderByDescending(x=>x.Time).ToList();
             var timed=rows.Where(x=>x.Duration.HasValue).ToList();
             var values=timed.Select(x=>x.Duration.Value).ToList();

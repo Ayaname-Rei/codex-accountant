@@ -10,25 +10,28 @@ namespace CodexUsageMonitor
     {
         internal decimal? Capacity, Remaining;
         internal decimal Cost, Points;
-        internal int Count, Missing;
+        internal int Count, Missing, Samples;
         internal string Reason;
-        internal bool Recent;
+        internal bool Recent, Previous, Gap, LocalOnly;
+        internal bool Partial { get { return Missing>0 || Gap; } }
         internal DateTimeOffset Start;
 
         internal static QuotaValue Measure(IEnumerable<UsageAttempt> rows,DateTimeOffset start,DateTimeOffset end,
-            decimal points,decimal left,bool recent)
+            decimal points,decimal left,bool recent,Prices historical)
         {
             var value=new QuotaValue{Start=start,Points=points,Recent=recent};
             foreach(var row in rows)
             {
                 if(row.Post==null || row.Time>end || (recent?row.Time<=start:row.Time<start))continue;
-                if(row.Uncertain || !row.Price.HasValue){value.Missing++;continue;}
+                // Keep an active price preview out of the estimate and leave the bill untouched.
+                var price=row.Uncertain ? null : historical==null ? row.Price :
+                    historical.Cost(new UsageAttempt{Post=row.Post});
+                if(!price.HasValue){value.Missing++;continue;}
                 value.Count++;
-                value.Cost+=row.Price.Value;
+                value.Cost+=price.Value;
             }
-            if(points<1)value.Reason="额度消耗不足 1 个百分点";
-            else if(value.Missing>0)value.Reason=value.Missing+" 次未计价或待核对";
-            else if(value.Cost<=0)value.Reason="同期没有可用的本机费用";
+            if(points<=0)value.Reason="等待额度使用比例上升";
+            else if(value.Cost<=0)value.Reason=value.Missing>0?"同期请求尚无可用价格，请检查账单核对":"同期尚无本机计费记录";
             else
             {
                 value.Capacity=value.Cost*100m/points;
@@ -47,54 +50,78 @@ namespace CodexUsageMonitor
             if(sample==null || fromDisk || quotaFailed || sample.Stale(now) || w.Expired(now))
                 return new QuotaValue{Reason="请刷新额度"};
             if(w.Reset<=0 || (w.Minutes!=300 && w.Minutes!=10080))return new QuotaValue{Reason="重置周期未知"};
-            if(prices.Current)return new QuotaValue{Reason="切回历史价后可估算"};
-            if(string.IsNullOrEmpty(sample.Owner))return new QuotaValue{Reason="无法确认账户"};
-            if(!demo && !historyReady)return new QuotaValue{Reason="等待历史同步成功"};
+            bool localOnly=string.IsNullOrEmpty(sample.Owner);
             if(sample.Windows.Select(x=>(x.Id??"").Split('/')[0]).Distinct().Skip(1).Any() &&
                 !(w.Id??"").StartsWith("codex/",StringComparison.OrdinalIgnoreCase))
                 return new QuotaValue{Reason="无法区分该额度池的请求"};
             var start=DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes);
             if(start>sample.At)return new QuotaValue{Reason="周期起点尚未确定"};
-            if(w.Used<1)return new QuotaValue{Reason="额度消耗不足 1 个百分点"};
-            var usage=all.Where(r=>!imported.ContainsKey(r.Thread));
-            var left=100m-(decimal)w.Used;
-            var blocked=quotaTrend.ChangedSince(w,start);
-            var gaps=books.Values.Where(b=>!imported.ContainsKey(b.Id) && (b.Error!=null ||
-                (b.Total>0 && !b.Rows.Any(r=>r.Post!=null)))).Select(b=>b.Updated).ToList();
-            var cycle=blocked?new QuotaValue{Reason="账户或周期变化，等待新样本"}:
-                gaps.Any(t=>t>=start.ToUnixTimeSeconds() && t<=sample.At.ToUnixTimeSeconds())?
-                new QuotaValue{Reason="同期历史同步不完整"}:
-                QuotaValue.Measure(usage,start,sample.At,100m-left,left,false);
-            if(cycle.Capacity.HasValue)return cycle;
-            // Use a clean measured interval if older records lack rates or ownership changed.
-            var baseline=quotaTrend.Baseline(w,now);
-            if(baseline==null || baseline.At<start || gaps.Any(t=>t>=baseline.At.ToUnixTimeSeconds() && t<=sample.At.ToUnixTimeSeconds()))return cycle;
-            var first=baseline.Windows.First(x=>x.Key==w.Key);
-            decimal delta=(decimal)w.Used-(decimal)first.Used;
-            if(delta<1)return cycle;
-            var recent=QuotaValue.Measure(usage,baseline.At,sample.At,delta,left,true);
-            return recent.Capacity.HasValue?recent:cycle;
+            // Each refresh recomputes a single cumulative ratio. Never sum overlapping snapshots.
+            var period=localOnly?null:quotaTrend.Period(w);
+            var end=sample.At;
+            var points=(decimal)w.Used;
+            var left=100m-points;
+            bool recent=quotaTrend.ChangedSince(w,start);
+            bool previous=false;
+            if(recent)
+            {
+                if(period==null || period.LastAt!=sample.At || period.FirstAt<start || points<=period.FirstUsed)
+                    return new QuotaValue{Reason="账户或周期变化，等待新的额度消耗"};
+                start=period.FirstAt;
+                points-=period.FirstUsed;
+            }
+            else if(points<=0)
+            {
+                if(period==null || period.Previous==null)
+                    return new QuotaValue{Reason="已用 0%，首次消耗后自动估算"};
+                previous=true;
+                period=period.Previous;
+                start=DateTimeOffset.FromUnixTimeSeconds(period.Reset).AddMinutes(-w.Minutes);
+                end=period.LastAt;
+                points=period.LastUsed;
+            }
+            var usage=imported.Count==0 ? all : all.Where(r=>r.Thread!=null && !imported.ContainsKey(r.Thread));
+            var historical=prices.Current?prices.WithRules(prices.Rules):null;
+            var result=QuotaValue.Measure(usage,start,end,points,left,recent,historical);
+            result.LocalOnly=localOnly;
+            result.Previous=previous;
+            result.Samples=period==null?1:period.Samples;
+            result.Gap=(!demo && !historyReady) || books.Values.Any(b=>b.Id!=null && !imported.ContainsKey(b.Id) &&
+                b.Updated>=start.ToUnixTimeSeconds() && b.Updated<=end.ToUnixTimeSeconds() &&
+                (b.Error!=null || (b.Total>0 && !b.Rows.Any(r=>r.Post!=null))));
+            return result;
         }
         private string Approx(decimal amount)
         {
             var value=ConvertMoney(amount);
             return (cny?"¥":"US$")+(value>0 && value<.01m?"<0.01":value.ToString("N2",Format));
         }
-        private void AddWindowValue(StackPanel body,QuotaWindow w,DateTimeOffset now)
+        private void AddWindowValue(StackPanel body,QuotaWindow w,DateTimeOffset now,bool compact)
         {
             if(w.Minutes!=300 && w.Minutes!=10080)return;
             var value=EstimateWindow(w,now);
+            var coverage="已计价 "+value.Count+"/"+(value.Count+value.Missing)+" 次";
             if(!value.Capacity.HasValue)
             {
-                body.Children.Add(Note("API 等值暂不可估算   ·   "+value.Reason,Muted));
+                if(!compact)body.Children.Add(Note("API 等值   ·   "+value.Reason+
+                    (value.Missing>0?"   ·   "+coverage:""),Muted));
                 return;
             }
-            var line=Strong("API 等值上限约 "+Approx(value.Capacity.Value),14,Ink);
-            body.Children.Add(Pair(line,Value("剩余约 "+Approx(value.Remaining.Value),15,Mint),10));
-            body.Children.Add(Note((value.Recent?"近期样本":"本周期粗估")+"   ·   "+
-                value.Start.ToOffset(DisplayZone).ToString("MM-dd HH:mm",Format)+" 起   ·   本机 "+value.Count+" 次 "+
-                Money(value.Cost)+"   /   消耗 "+value.Points.ToString("0.##",Format)+" 个百分点"+
-                (value.Points<5?"   ·   样本偏少，波动较大":""),Muted));
+            var label=value.LocalOnly?"本机粗估 · 账户未核实":value.Previous?"上周期参考":value.Recent?"变更后样本":"本周期";
+            var warning=value.Gap?"记录不全，可能偏低":value.Partial?"部分计价，可能偏低":value.Points<5?"消耗较少，波动较大":"";
+            var remaining=Approx(value.Remaining.Value);
+            var capacity=Approx(value.Capacity.Value);
+            if(compact)
+            {
+                body.Children.Add(Text("API 剩余约 "+remaining+" / "+capacity+
+                    (value.LocalOnly?"  ·  本机粗估":value.Previous?"  ·  上期参考":value.Partial?"  ·  可能偏低":""),12,Muted));
+                return;
+            }
+            body.Children.Add(Pair(Strong("API 等值上限约 "+capacity,14,Ink),
+                Value("剩余约 "+remaining,15,Mint),8));
+            body.Children.Add(Note(label+"   ·   "+value.Start.ToOffset(DisplayZone).ToString("MM-dd HH:mm",Format)+
+                " 起   ·   "+coverage+"   ·   "+Money(value.Cost)+" / "+value.Points.ToString("0.####",Format)+
+                " 个百分点"+(value.LocalOnly?"":"   ·   "+value.Samples+" 次采样")+(warning.Length==0?"":"   ·   "+warning),Muted));
         }
     }
 }

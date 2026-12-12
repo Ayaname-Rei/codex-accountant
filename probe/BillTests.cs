@@ -86,7 +86,7 @@ namespace CodexUsageMonitor
             Expect(Flow.Percentile(new double[]{1,4,2,3},.95)==4,"p95");
             Expect(Level(80,100)==80 && Level(100,0)==0 && Level(null,10)==0 && Crossed("demo",50) && !Crossed("demo",50) && Crossed("demo",100),"budget suppression");
             ReadOptions(new[]{"diagnosis=0.1,40,300","budgets=1,2,3,4,5,6,7","layout=350,12,75,20","contextAlert=on","budgetAlert=on"});
-            Expect(IsAlert(calls[0],1)&&IsAlert(calls[0],2)&&budgets[6]==7 && notifyContext && notifyBudget && BarWidth==350,"custom alerts");
+            Expect(IsAlert(calls[0],1)&&IsAlert(calls[0],2)&&budgets[6]==7 && notifyContext && notifyBudget && BarWidth==350+PerformanceWidth,"custom alerts");
             ReadOptions(new[]{"diagnosis=1,20,1000","layout=0,12,100,0","slots=10,11,13,17"});
             Expect(CapsuleText().Length>0 && !notifyBudget && !notifyContext,"new slots");
             var row=bill.Rows.Single();
@@ -307,11 +307,14 @@ namespace CodexUsageMonitor
 
         internal static void TestBills()
         {
-            var root = Path.GetFullPath(Path.Combine("qa-07", "bills", Guid.NewGuid().ToString("N")));
+            var root = Path.GetFullPath(Path.Combine("qa-08", "bills", Guid.NewGuid().ToString("N")));
             const string a = DemoThread, b = "00000000-0000-4000-8000-000000000002";
+            var localQuota=new Monitor(Path.Combine(root,"localQuota"),false);
+            using(localQuota.ledger)localQuota.CheckLocalOnlyQuota();
             var review=new Monitor(Path.Combine(root,"review"),false);
             using(review.ledger)
             {
+                review.CheckPerformance();
                 review.CheckReview();
                 review.CheckProjectLimits();
                 review.CheckQuotaValues();

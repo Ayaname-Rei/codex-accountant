@@ -13,7 +13,7 @@ namespace CodexUsageMonitor
     {
         private int settingPage;
         private string priceModel,settingsNotice;
-        private int customWidth,fontSize=12,opacity=100,extraLeft;
+        private int customWidth,fontSize=13,opacity=100,extraLeft;
         private static bool Amount(string value,out decimal result)
         {
             return decimal.TryParse(value.Trim(),NumberStyles.AllowDecimalPoint,Format,out result) && result>=0 && result<=1000000 && decimal.Round(result,6)==result;
@@ -194,11 +194,11 @@ namespace CodexUsageMonitor
         {
             var card=Section("胶囊外观");
             var grid=new UniformGrid{Columns=4};
-            string[] titles={"宽度 · 0 自动","字号 · 10–16","不透明度 · 40–100","左移 · 0–300"};
+            string[] titles={"前四位宽度 · 0 自动","字号 · 10–16","不透明度 · 40–100","左移 · 0–300"};
             var inputs=new[]{customWidth,fontSize,opacity,extraLeft}.Select(x=>Entry(x.ToString(Format),90)).ToList();
             for(int i=0;i<4;i++)grid.Children.Add(Field(titles[i],inputs[i]));
             card.Children.Add(grid);
-            var hint=Note("自定义宽度可选 220–600。窗口空间不足时使用托盘。",Muted);
+            var hint=Note("前四位宽度可选 220–600。第五位单独加宽，高度固定 30。窄窗自动紧凑或回到托盘。",Muted);
             card.Children.Add(Pair(hint,Link("应用外观",()=>{
                 var p=ParseList(string.Join(",",inputs.Select(x=>x.Text)),4,600);
                 if(p==null || (p[0]!=0 && p[0]<220)||p[1]<10||p[1]>16||p[2]<40||p[2]>100||p[3]>300)

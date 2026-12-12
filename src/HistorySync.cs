@@ -242,7 +242,7 @@ namespace CodexUsageMonitor
                     if(hook.Post!=null)foreach(var field in hook.Post)if(field.Value!=null)post[field.Key]=field.Value;
                     post["origin"]="历史 + 钩子";
                     post["match"]=hit.Response!=null && hook.Response==hit.Response?"响应 ID 一致":"用量与时间匹配";
-                    var merged=new UsageAttempt {Pre=hook.Pre,Post=post};
+                    var merged=new UsageAttempt {Pre=hook.Pre,Post=post,Timing=hook.Timing};
                     merged.Price=prices.Cost(merged);
                     book.Rows.Add(merged);
                 }

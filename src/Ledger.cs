@@ -181,7 +181,8 @@ namespace CodexUsageMonitor
     {
         internal Dictionary<string, object> Pre, Post;
         internal decimal? Price;
-        internal bool Uncertain;
+        internal bool Uncertain,TimingChecked;
+        internal ResponseTiming Timing;
         internal long Written { get { return Ledger.Number(Post,"cacheWrite")??0; } }
         internal long? Ordinary { get { return Input-Cached-Written; } }
         internal bool ValidSplit { get { return Ordinary>=0 && Cached>=0 && Written>=0 && Output>=0; } }

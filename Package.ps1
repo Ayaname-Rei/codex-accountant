@@ -4,7 +4,7 @@ param()
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
-    $version = '0.7.0'
+    $version = '0.8.0'
     $out = "build-$version"
     & ./Build.ps1 -Out $out -Test
     $app = [Reflection.AssemblyName]::GetAssemblyName((Resolve-Path "$out/CodexUsageMonitor.exe").Path)

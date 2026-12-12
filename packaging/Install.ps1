@@ -13,11 +13,11 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
 if ($root.Length -lt 4 -or $root -match '[\r\n%]') { throw 'Choose a dedicated installation folder.' }
 $appRoot = Join-Path $root 'App'
-$version = '0.7.0'
+$version = '0.8.0'
 $app = Join-Path $appRoot $version
 $data = Join-Path $root 'Data'
 $previous = $app
-foreach ($candidate in '0.7.0','0.6.0','0.5.0','0.4.0','0.3.0','0.2.0') {
+foreach ($candidate in '0.8.0','0.7.0','0.6.0','0.5.0','0.4.0','0.3.0','0.2.0') {
     $dir = Join-Path $appRoot $candidate
     if ((Test-Path -LiteralPath (Join-Path $dir 'UsageHook.exe')) -and (Test-Path -LiteralPath (Join-Path $dir 'CodexUsageMonitor.exe'))) {
         $previous = $dir
@@ -59,7 +59,7 @@ if ($CompanionOnly) {
     $original = (Get-FileHash -LiteralPath $previousExe -Algorithm SHA256).Hash
     $incoming = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'CodexUsageMonitor.exe') -Algorithm SHA256).Hash
     if ($original -ne $incoming) {
-        $stage = "$previousExe.0.7.0.pending"
+        $stage = "$previousExe.0.8.0.pending"
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'CodexUsageMonitor.exe') -Destination $stage -Force
         Stop-PreviousMonitor @($previousExe)
         [IO.File]::Replace($stage, $previousExe, "$previousExe.$($original.Substring(0,12)).bak")
@@ -68,8 +68,8 @@ if ($CompanionOnly) {
     $priceSource = Join-Path $PSScriptRoot 'prices.json'
     $priceHash = (Get-FileHash -LiteralPath $prices).Hash
     if ($priceHash -ne (Get-FileHash -LiteralPath $priceSource).Hash) {
-        Copy-Item -LiteralPath $priceSource -Destination "$prices.0.7.0.pending" -Force
-        [IO.File]::Replace("$prices.0.7.0.pending",$prices,"$prices.$($priceHash.Substring(0,12)).bak")
+        Copy-Item -LiteralPath $priceSource -Destination "$prices.0.8.0.pending" -Force
+        [IO.File]::Replace("$prices.0.8.0.pending",$prices,"$prices.$($priceHash.Substring(0,12)).bak")
     }
     Save-IndexRoot
     if ($Start) {

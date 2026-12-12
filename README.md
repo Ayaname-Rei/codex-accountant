@@ -2,7 +2,9 @@
 
 [English](README.en.md) · [已发布版本](https://github.com/Ayaname-Rei/codex-accountant/releases) · [版本记录](CHANGELOG.md) · [MIT 许可](LICENSE)
 
-**0.7.0** 新增 5 小时与每周额度的 API 等值估算、全局账单核对、补价影响预览和项目独立月预算。
+**[v0.8.0.2](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/v0.8.0.2)** 是 0.8.0 的第二次修订。安装包沿用 `0.8.0` 文件名，主程序的文件版本为 `0.8.0.2`。额度已刷新但账户身份暂不可用时，可查看本机粗估金额。
+
+胶囊仅加宽，高度仍为 30 DIP。升级沿用原四项，新增一个可独立隐藏的响应性能位置，同时显示每秒输出 Token 和首字延迟。
 
 切换 Codex 对话时，标题栏上的小胶囊会显示这条对话的 Token、API 估值和请求次数。想知道哪一轮最贵，可以点开胶囊逐次查看，也可以翻阅其他对话的历史账单。
 
@@ -16,14 +18,14 @@
 
 准备 Windows x64、Windows 应用包版 Codex 桌面客户端、.NET Framework 4.8 和 PowerShell 7。若要导入压缩历史，请先安装可信来源的 Zstandard，确保 PowerShell 能找到 `zstd.exe`。
 
-1. 可运行 `./Package.ps1` 在 `dist/` 生成 `CodexUsageMonitor-0.7.0-windows-x64.zip` 和 `.sha256`，也可在 [Releases](https://github.com/Ayaname-Rei/codex-accountant/releases) 获取已发布的版本。带有 “Source code” 的压缩包供开发者编译。
+1. 可运行 `./Package.ps1` 在 `dist/` 生成 `CodexUsageMonitor-0.8.0-windows-x64.zip` 和 `.sha256`，也可在 [Releases](https://github.com/Ayaname-Rei/codex-accountant/releases) 获取已发布的版本。带有 “Source code” 的压缩包供开发者编译。
 2. 发行包未签名。用下方命令计算 ZIP 的 SHA-256，与校验文件比对，解压后审阅[安装脚本](packaging/Install.ps1)。
 
    ```powershell
-   Get-FileHash .\CodexUsageMonitor-0.7.0-windows-x64.zip -Algorithm SHA256
+   Get-FileHash .\CodexUsageMonitor-0.8.0-windows-x64.zip -Algorithm SHA256
    ```
 
-3. 在解压目录打开 PowerShell 7。首次安装运行下方命令。已有 0.2.0、0.3.0、0.4.0、0.5.0 或 0.6.0 的用户请使用 `./Install.ps1 -CompanionOnly -Start` 保留原钩子。
+3. 在解压目录打开 PowerShell 7。首次安装运行下方命令。已有 0.2.0、0.3.0、0.4.0、0.5.0、0.6.0、0.7.0 或 0.8.0 早期修订版的用户请使用 `./Install.ps1 -CompanionOnly -Start` 保留原钩子。
 
    ```powershell
    ./Install.ps1 -Start
@@ -69,11 +71,26 @@
 
 </details>
 
+## 看懂第五位
+
+![五位胶囊，标准宽度 560，高度 30](docs/images/five-560.png)
+
+![五位胶囊，窄窗示例宽度 430，高度 30](docs/images/five-430.png)
+
+- 「均」表示输出 Token 除以整次请求的秒数，包含等待时间和可能的推理 Token。等本次请求结束后更新，与旧的近 5 分钟消耗速度不同。
+- 「首字≈」从请求开始算到前台助手文本控件首次出现，包含界面渲染和采样延迟。仅在随后确认文本增长且可匹配唯一请求时显示。无可靠数据时显示「—」。真实窗口支持取决于 Codex 桌面版的控件结构。
+- 悬停第五位查看来源，单击打开调用明细。在「控制中心 → 显示与采集」可单独隐藏第五位、关闭首字观测或调整原四项。在「成本诊断 → 性能时间线」可比较最近 20 或 100 次主请求。
+- 首字观测默认开启，限当前前台已匹配的对话。仅在内存中判断可见助手文本长度，记录请求摘要和毫秒数。详见[数据边界](SECURITY.md)。
+
+![性能统计及模型对比](docs/images/performance.png)
+
 ## 额度还相当于多少 API 费用
 
 进入「额度中心」点击「刷新额度」。每个有效窗口会显示等值上限、剩余金额、采样起点和参与计算的本机费用，支持 USD 或按手动汇率换算 CNY。
 
 ![每周和 5 小时额度的 API 等值估算示例](docs/images/panel-6.png)
+
+有一次有效额度快照、正的消耗比例和本机已计价费用，就能看到初估。若额度已刷新但无法核实账户，界面会标明「本机粗估」，仅适用于本机单一账户，暂不预测耗尽时间。缺价和疑似重复的请求会跳过，界面同时显示覆盖数量。每次刷新、同步或补价都会重新计算。正常重置后用量仍为 0% 时，符合条件的窗口可暂用同账户的上周期参考值。对话总览也显示各窗口的预估剩余金额。
 
 例如，5 小时窗口已用 25%，同期本机请求按历史规则估值 5 美元，推算整个窗口约值 20 美元，剩余约 15 美元。周额度独立换算，同一笔请求可能占用两个窗口，**两者不可相加**。这些数字只适用于类似的模型组合，其他设备和账户混用可能影响结果，不能兑换或用于结算。
 
@@ -102,7 +119,7 @@
 
 ## 隐私与故障排查
 
-历史同步在本机处理索引对应的会话文件，范围独立于钩子授权列表。台账和计量缓存不保存聊天正文。导出文件可能包含对话标题、项目名和技术 ID，请妥善保管。自动刷新和桌面提醒默认关闭。启用后每 4 分钟通过 Codex 查询额度与账户。预测需要同账户同周期至少 3 个样本且跨度达到 10 分钟。详见[安全与隐私](SECURITY.md)。
+历史同步在本机处理索引对应的会话文件，范围独立于钩子授权列表。台账和计量缓存不保存聊天正文。导出文件可能包含对话标题、项目名和技术 ID，请妥善保管。自动刷新和桌面提醒默认关闭。启用后每 4 分钟通过 Codex 查询额度与账户。耗尽时间预测需要同账户同周期至少 3 个样本且跨度达到 10 分钟。详见[安全与隐私](SECURITY.md)。
 
 | 现象 | 建议 |
 | --- | --- |
@@ -121,6 +138,6 @@ cd codex-accountant
 ./Build.ps1 -Test
 ```
 
-构建产物位于 `build-0.7.0/`。运行 `./Package.ps1` 可生成 ZIP 和校验文件。欢迎阅读[贡献指南](CONTRIBUTING.md)或提交[问题反馈](https://github.com/Ayaname-Rei/codex-accountant/issues)。
+构建产物位于 `build-0.8.0/`。运行 `./Package.ps1` 可生成 ZIP 和校验文件。欢迎阅读[贡献指南](CONTRIBUTING.md)或提交[问题反馈](https://github.com/Ayaname-Rei/codex-accountant/issues)。
 
 本项目使用 [MIT 许可](LICENSE)。价格表基于 Token Counter 1.11.0，保留 [Jack H 的原始 MIT 许可](packaging/PRICE-TABLE-LICENSE.txt)。

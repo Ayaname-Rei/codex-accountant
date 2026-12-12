@@ -42,7 +42,7 @@ namespace CodexUsageMonitor
                 try
                 {
                     Send(server,Ledger.Json.Serialize(new {id=1,method="initialize",@params=new {
-                        clientInfo=new {name="codex-usage-monitor",version="0.7.0"},capabilities=new {explicitGatewayOauth=true}}}));
+                        clientInfo=new {name="codex-usage-monitor",version="0.8.0"},capabilities=new {explicitGatewayOauth=true}}}));
                     Receive(server,clock,1);
                     Send(server,Ledger.Json.Serialize(new {method="initialized"}));
                     Send(server,Ledger.Json.Serialize(new {id=2,method="account/rateLimits/read"}));
@@ -51,10 +51,13 @@ namespace CodexUsageMonitor
                     // Identity stays in memory for continuity checks only. Never save account fields.
                     try
                     {
+                        // Slow startup or rate-limit reads must not consume the identity lookup's budget.
+                        clock.Restart();
                         Send(server,Ledger.Json.Serialize(new {id=3,method="account/read",@params=new {refreshToken=false}}));
-                        var data=Ledger.Get(Receive(server,clock,3),"account") as Dictionary<string,object>;
-                        var account=Ledger.Text(data,"accountId")??Ledger.Text(data,"email");
-                        if(!string.IsNullOrEmpty(account))
+                        var data=Ledger.Get(Receive(server,clock,3,3000),"account") as Dictionary<string,object>;
+                        var account=Ledger.Text(data,"accountId");
+                        if(string.IsNullOrWhiteSpace(account))account=Ledger.Text(data,"email");
+                        if(!string.IsNullOrWhiteSpace(account))
                             using(var hash=System.Security.Cryptography.SHA256.Create())
                                 sample.Owner=Convert.ToBase64String(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(account)));
                     }
@@ -83,12 +86,12 @@ namespace CodexUsageMonitor
             server.StandardInput.Flush();
         }
 
-        private static Dictionary<string, object> Receive(Process server, Stopwatch clock, int id)
+        private static Dictionary<string, object> Receive(Process server, Stopwatch clock, int id, int timeoutMs=10000)
         {
-            while (clock.ElapsedMilliseconds < 10000)
+            while (clock.ElapsedMilliseconds < timeoutMs)
             {
                 var read = server.StandardOutput.ReadLineAsync();
-                if (!read.Wait(Math.Max(1, 10000 - (int)clock.ElapsedMilliseconds)) || read.Result == null) break;
+                if (!read.Wait(Math.Max(1, timeoutMs - (int)clock.ElapsedMilliseconds)) || read.Result == null) break;
                 if (read.Result.Length > 262144) continue;
                 var data = Ledger.Json.DeserializeObject(read.Result) as Dictionary<string, object>;
                 if (Ledger.Number(data, "id") != id) continue;
@@ -169,10 +172,29 @@ namespace CodexUsageMonitor
         }
     }
 
+    // A cumulative interval survives the short speed forecast's one-hour cutoff.
+    // Only the endpoints and sample count are needed, never a second copy of usage.
+    internal sealed class QuotaPeriod
+    {
+        internal DateTimeOffset FirstAt, LastAt;
+        internal decimal FirstUsed, LastUsed;
+        internal int Samples;
+        internal long Reset;
+        internal bool Interrupted;
+        internal QuotaPeriod Previous;
+    }
+
     internal sealed class QuotaTrend
     {
         private readonly List<QuotaSample> samples=new List<QuotaSample>();
         private readonly Dictionary<string,int> notified=new Dictionary<string,int>();
+        private Dictionary<string,QuotaPeriod> periods=new Dictionary<string,QuotaPeriod>();
+        internal QuotaPeriod Period(QuotaWindow w)
+        {
+            QuotaPeriod period;
+            return periods.TryGetValue(w.Key,out period)?period:null;
+        }
+        private string lastKnownOwner;
         private DateTimeOffset changedOwner;
         private readonly Dictionary<string,DateTimeOffset> changedWindows=new Dictionary<string,DateTimeOffset>();
         internal bool ChangedSince(QuotaWindow w,DateTimeOffset start)
@@ -183,22 +205,46 @@ namespace CodexUsageMonitor
         internal void Add(QuotaSample next)
         {
             var last=samples.LastOrDefault();
-            if(last!=null)
+            // A missing identity interrupts forecasting, but is not evidence of a switch.
+            // Remember the last verified owner across gaps so A -> unknown -> B is isolated.
+            bool verified=!string.IsNullOrEmpty(next.Owner);
+            bool continuous=last!=null && next.Owner==last.Owner && next.At>last.At;
+            if((last!=null && next.At<=last.At) ||
+                (verified && lastKnownOwner!=null && next.Owner!=lastKnownOwner))changedOwner=next.At;
+            if(verified)lastKnownOwner=next.Owner;
+            var current=new Dictionary<string,QuotaPeriod>();
+            foreach(var w in next.Windows)
             {
-                if(last.Owner!=next.Owner || next.At<=last.At)changedOwner=next.At;
-                foreach(var win in next.Windows)
+                if((w.Minutes!=300 && w.Minutes!=10080) ||
+                    w.Reset<=0 || w.Expired(next.At) || w.Reset-w.Minutes*60>next.At.ToUnixTimeSeconds())continue;
+                var start=DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes);
+                var previous=last==null?null:last.Windows.FirstOrDefault(p=>p.Id==w.Id);
+                var old=continuous && previous!=null?Period(previous):null;
+                bool reset=previous!=null && previous.Reset>0 && previous.Reset<=start.ToUnixTimeSeconds()
+                    && previous.Minutes==w.Minutes;
+                bool same=previous!=null && previous.Key==w.Key && previous.Used<=w.Used;
+                if(previous!=null && !same && !reset)changedWindows[w.Id]=next.At;
+                if(!verified)continue;
+                var period=same?old:null;
+                if(period==null)
                 {
-                    var previous=last.Windows.FirstOrDefault(w=>w.Id==win.Id);
-                    if(previous!=null && (previous.Key!=win.Key || previous.Used>win.Used))
+                    period=new QuotaPeriod{FirstAt=next.At,FirstUsed=(decimal)w.Used,
+                        Reset=w.Reset,Interrupted=ChangedSince(w,start)};
+                    // Keep only one same-account reference, never an unbounded chain.
+                    if(reset && old!=null && !period.Interrupted && !old.Interrupted && old.LastUsed>=5 &&
+                        (next.At-old.LastAt).TotalMinutes<=w.Minutes)
                     {
-                        bool cleanReset=previous.Reset>0 && previous.Reset<=next.At.ToUnixTimeSeconds()
-                            && win.Reset>previous.Reset && (win.Minutes==300 || win.Minutes==10080)
-                            && win.Reset-win.Minutes*60>=previous.Reset;
-                        if(!cleanReset)changedWindows[win.Id]=next.At;
+                        old.Previous=null;
+                        period.Previous=old;
                     }
                 }
+                period.LastAt=next.At;
+                period.LastUsed=(decimal)w.Used;
+                period.Samples++;
+                current[w.Key]=period;
             }
-            if(last==null || next.Owner!=last.Owner || next.At<=last.At || (next.At-last.At).TotalMinutes>15)
+            periods=current;
+            if(!continuous || (next.At-last.At).TotalMinutes>15)
             {
                 samples.Clear();
                 notified.Clear();
@@ -206,10 +252,10 @@ namespace CodexUsageMonitor
             samples.RemoveAll(s=>(next.At-s.At).TotalMinutes>60);
             samples.Add(next);
         }
-        internal QuotaSample Baseline(QuotaWindow window,DateTimeOffset now)
+        private QuotaSample Baseline(QuotaWindow window,DateTimeOffset now)
         {
             var last=samples.LastOrDefault();
-            if(last==null || last.Owner==null || last.Stale(now) || window.Reset==0 || window.Expired(now))return null;
+            if(last==null || string.IsNullOrEmpty(last.Owner) || last.Stale(now) || window.Reset==0 || window.Expired(now))return null;
             double prev=window.Used;
             int count=0;
             double duration=0;

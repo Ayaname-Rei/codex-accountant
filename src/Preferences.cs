@@ -19,7 +19,10 @@ namespace CodexUsageMonitor
         private decimal fx=7m;
         private decimal ConvertMoney(decimal dollars){return cny?dollars*fx:dollars;}
         private string PriceOf(UsageAttempt r){return r.Price.HasValue?Money(r.Price.Value):r.PriceLabel;}
-        private double BarWidth {get{return customWidth>0?customWidth:slots.SequenceEqual(Presets[0])?(showCost?CapsuleCostWidth:CapsuleWidth):402;}}
+        private bool performance=true,observeFirst=true;
+        private double BaseWidth {get{return customWidth>0?customWidth:slots.SequenceEqual(Presets[0])?(showCost?CapsuleCostWidth:CapsuleWidth):402;}}
+        private double PerformanceWidth {get{return Math.Max(198,Math.Ceiling(15.5*fontSize));}}
+        private double BarWidth {get{return !performance?BaseWidth:customWidth>0?customWidth+PerformanceWidth:Math.Max(560,350+PerformanceWidth);}}
         private UsageAttempt lastRoundRequest;
         private decimal? lastRoundAmount;
         private string ShortCost(decimal? usd)
@@ -41,7 +44,7 @@ namespace CodexUsageMonitor
         private double? recentCache;
         private long? recentTokens;
         private int agentCount;
-        private string CapsuleText()
+        private string CapsuleText(bool compact=false)
         {
             var book=Book(conversation.Focus.ThreadId);
             if(totalsDate!=Today)ResetTotals();
@@ -119,7 +122,15 @@ namespace CodexUsageMonitor
                         break;
                 }
             }
-            return (prices.Current?"试算  ":"")+(bound!=null?"手动  ":"")+(running?"请求中  ":"")+(parts.Count==0?"用量监控":string.Join("  ·  ",parts));
+            if(compact)for(int i=0;i<parts.Count;i++)
+            {
+                string value=parts[i];
+                if(value.EndsWith(" Token") && total.HasValue)
+                    parts[i]=total>=1000000?(total.Value/1000000d).ToString("0.##",Format)+"M":total>=1000?(total.Value/1000d).ToString("0.#",Format)+"k":Num(total);
+                else parts[i]=value.Replace("上下文 ","窗").Replace("缓存 ","缓").Replace("本轮 ","轮").Replace("今日 ","日").Replace(" 后重置","").Replace("小时","h").Replace(" 分","m");
+                if(parts[i].Length>14 && slots.Contains(13) && book!=null && value==(book.Rows.Count>0?book.Rows[0].Model:book.Model))parts[i]=parts[i].Substring(0,13)+"…";
+            }
+            return (prices.Current?"试算  ":"")+(bound!=null?"手动  ":"")+(running?"请求中  ":"")+(parts.Count==0?"用量监控":string.Join(compact?" · ":"  ·  ",parts));
         }
         private static TextBox Entry(string value,int width)
         {
@@ -142,10 +153,18 @@ namespace CodexUsageMonitor
         {
             if(slots.Contains(id))return;
             int blank=Array.IndexOf(slots,0);
-            slots[blank<0?3:blank]=id;
+            if(blank>=0)slots[blank]=id;
+            else
+            {
+                if(id==2)showCost=false;
+                if(id==3)showCount=false;
+                settingsNotice="前四位已满，请在下方选择要替换的位置。";
+            }
         }
         private void ReadOptions(string[] lines)
         {
+            performance=!lines.Contains("performance=off");
+            observeFirst=!lines.Contains("observeFirst=off");
             ReadControls(lines);
             ReadProjectLimits(lines);
             autoQuota=lines.Contains("autoQuota=on");
@@ -173,7 +192,7 @@ namespace CodexUsageMonitor
         }
         private string[] OptionLines()
         {
-            return new[]{"offset="+DisplayZone.TotalHours.ToString(Format),"budgets="+string.Join(",",budgets.Select(x=>x.ToString(Format))),
+            return new[]{performance?"performance=on":"performance=off",observeFirst?"observeFirst=on":"observeFirst=off","offset="+DisplayZone.TotalHours.ToString(Format),"budgets="+string.Join(",",budgets.Select(x=>x.ToString(Format))),
                     "diagnosis="+highFee.ToString(Format)+","+lowCache+","+minInput,
                     "layout="+customWidth+","+fontSize+","+opacity+","+extraLeft,
                     notifyBudget?"budgetAlert=on":"budgetAlert=off",notifyContext?"contextAlert=on":"contextAlert=off",
@@ -184,7 +203,7 @@ namespace CodexUsageMonitor
         }
         private void SaveOptions()
         {
-            if(capsule!=null){capsule.Width=BarWidth;capsule.Opacity=opacity/100d;label.FontSize=fontSize;}
+            if(capsule!=null){capsule.Width=BarWidth;capsule.Opacity=opacity/100d;label.FontSize=fontSize;nextPerformance=DateTime.MinValue;}
             try
             {
                 var path=Path.Combine(home,"display.txt");
@@ -214,7 +233,10 @@ namespace CodexUsageMonitor
                     showCost=slots.Contains(2);showCount=slots.Contains(3);
                     SaveOptions();}));
             }
-            body.Children.Add(Pair(picker,Toggle("导出时脱敏",redact,b=>redact=b),10));
+            body.Children.Add(Pair(picker,Toggle("⑤ 响应性能  ·  速度与首字",performance,b=>performance=b),10));
+            body.Children.Add(CapsulePreview());
+            body.Children.Add(Pair(Toggle("观测前台助手首字（仅保存耗时）",observeFirst,b=>observeFirst=b),
+                Toggle("导出时脱敏",redact,b=>redact=b),8));
             var settings=Horizontal();
             settings.Children.Add(Segments(new[]{"USD","CNY"},cny?1:0,i=>{cny=i==1;SaveOptions();}));
             settings.Children.Add(Text("    1 USD ≈ ",12,Muted));

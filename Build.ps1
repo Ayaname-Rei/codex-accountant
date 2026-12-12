@@ -1,4 +1,4 @@
-param([string]$Out = 'build-0.7.0',[switch]$Test)
+param([string]$Out = 'build-0.8.0',[switch]$Test,[switch]$DesktopTest)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -14,18 +14,24 @@ try {
     & $compiler @options "/out:$Out\UsageHook.exe" src\UsageHook.cs
     if ($LASTEXITCODE) { throw 'Hook compilation failed' }
     Copy-Item LICENSE,packaging/Install.ps1,packaging/README.md,packaging/prices.json,packaging/PRICE-TABLE-LICENSE.txt -Destination $Out
-    if ($Test) {
-        $null = New-Item -ItemType Directory -Path qa-07 -Force
-        & $compiler @options @wpf /main:CodexUsageMonitor.BillTests /out:qa-07\BillTests.exe @source probe\BillTests.cs probe\ReviewTests.cs
+    if ($Test -or $DesktopTest) {
+        $null = New-Item -ItemType Directory -Path qa-08 -Force
+        & $compiler @options @wpf /main:CodexUsageMonitor.BillTests /out:qa-08\BillTests.exe @source probe\BillTests.cs probe\ReviewTests.cs probe\PerformanceTests.cs
         if ($LASTEXITCODE) { throw 'Bill test compilation failed' }
-        & $compiler @options @wpf /main:CodexUsageMonitor.FollowTests /out:qa-07\FollowTests.exe @source probe\FollowTests.cs
+        & $compiler @options @wpf /main:CodexUsageMonitor.FollowTests /out:qa-08\FollowTests.exe @source probe\FollowTests.cs
         if ($LASTEXITCODE) { throw 'Test compilation failed' }
-        Copy-Item "$Out/prices.json" -Destination qa-07
-        & .\qa-07\FollowTests.exe
+        if ($DesktopTest) {
+            & $compiler @options @wpf /main:CodexUsageMonitor.DesktopTimingTests /out:qa-08\DesktopTimingTests.exe @source probe\DesktopTimingTests.cs
+            if ($LASTEXITCODE) { throw 'Desktop timing test compilation failed' }
+            & .\qa-08\DesktopTimingTests.exe
+            if ($LASTEXITCODE) { throw 'Desktop timing test failed' }
+        }
+        Copy-Item "$Out/prices.json" -Destination qa-08
+        & .\qa-08\FollowTests.exe
         if ($LASTEXITCODE) { throw 'Follow tests failed' }
-        & .\qa-07\BillTests.exe
+        & .\qa-08\BillTests.exe
         if ($LASTEXITCODE) { throw 'Bill tests failed' }
-        $proof = Join-Path $PWD 'qa-07\demo'
+        $proof = Join-Path $PWD 'qa-08\demo'
         & "$Out\CodexUsageMonitor.exe" --smoke $proof | Out-Null
         if ($LASTEXITCODE) { throw 'Render failed' }
         $result = Get-Content -LiteralPath "$proof/smoke-result.json" -Raw | ConvertFrom-Json

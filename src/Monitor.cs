@@ -19,7 +19,7 @@ using System.Windows.Threading;
 using Forms = System.Windows.Forms;
 using ShapePath = System.Windows.Shapes.Path;
 
-[assembly: System.Reflection.AssemblyVersion("0.7.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.8.0.2")]
 namespace CodexUsageMonitor
 {
     internal sealed partial class Monitor
@@ -94,6 +94,7 @@ namespace CodexUsageMonitor
             prices = new Prices(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "prices.json"),home);
             try{priceBaseline=RuleFileStamp(PricePath);}catch(IOException){}catch(UnauthorizedAccessException){}
             ledger = new Ledger(Path.Combine(home, "usage.sqlite"));
+            if(!demo)timings=new TimingStore(home);
             LoadPreferences();
             LoadBudgetHistory();
             InitQuota();
@@ -105,7 +106,7 @@ namespace CodexUsageMonitor
         {
             WindowAnchor.DpiAware();
             string mode = args.Length > 0 ? args[0] : "";
-            if (mode != "" && mode != "--demo" && mode != "--smoke" && mode != "--verify-data" && mode != "--home") return;
+            if (mode != "" && mode != "--demo" && mode != "--smoke" && mode != "--verify-data" && mode != "--home" && mode != "--quota") return;
             if (mode != "" && (args.Length != 2 || !Path.IsPathRooted(args[1]))) return;
             string path = mode == "" ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexUsageMonitor", "Data") : Path.GetFullPath(args[1]);
             bool smoke = mode == "--smoke" || mode == "--verify-data";
@@ -119,7 +120,17 @@ namespace CodexUsageMonitor
                     try
                     {
                         if (smoke) monitor.Smoke(mode == "--smoke");
-                        else { monitor.Start(app); app.Run(); }
+                        else
+                        {
+                            monitor.Start(app);
+                            if(mode=="--quota")
+                            {
+                                monitor.ShowPanel();
+                                monitor.tabs.SelectedIndex=5;
+                                monitor.ToggleWindow();
+                            }
+                            app.Run();
+                        }
                     }
                     finally { monitor.ledger.Dispose(); }
                 }
@@ -138,6 +149,7 @@ namespace CodexUsageMonitor
             if (!demo)
             {
                 tracking = new ActiveConversationTracker(home);
+                observer=new DesktopPerformance();
                 sync = new HistorySync(home,prices);
                 conversation.ShowVisible(null, attempts);
             }
@@ -167,7 +179,11 @@ namespace CodexUsageMonitor
             };
             DockPanel.SetDock(disclosure, Dock.Right);
             capsuleLayout.Children.Add(disclosure);
+            performancePanel=CreatePerformanceField(true);
+            DockPanel.SetDock(performancePanel,Dock.Right);
+            capsuleLayout.Children.Add(performancePanel);
             capsuleLayout.Children.Add(label);
+            DrawPerformance(performancePanel,PrimaryRow(Book(conversation.Focus.ThreadId)),false);
             var trigger = new Button {
                 Content = capsuleLayout, Background = Brushes.Transparent, Foreground = Ink, BorderThickness = new Thickness(0),
                 Padding = new Thickness(10, 0, 8, 0), HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -177,6 +193,7 @@ namespace CodexUsageMonitor
             trigger.Click += (sender, evt) =>
             {
                 hoverOpen.Stop();
+                if(performancePanel.IsMouseOver){ShowPerformanceRequest();return;}
                 if (panel != null && panel.IsVisible && !panelPreview && !detached) HidePanel();
                 else ShowPanel();
             };
@@ -192,7 +209,7 @@ namespace CodexUsageMonitor
             hoverOpen = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
             hoverOpen.Tick += (sender, evt) => {
                 hoverOpen.Stop();
-                if (!detached && hover && placed && capsule.IsMouseOver && (panel == null || !panel.IsVisible)) ShowPanel(true);
+                if (!detached && hover && placed && capsule.IsMouseOver && !performancePanel.IsMouseOver && (panel == null || !panel.IsVisible)) ShowPanel(true);
             };
             hoverClose = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
             hoverClose.Tick += (sender, evt) => {
@@ -214,6 +231,7 @@ namespace CodexUsageMonitor
             tray.DoubleClick += (sender, evt) => ShowPanel();
             app.Exit += (sender, evt) => {
                 if (tracking != null) tracking.Dispose();
+                if(observer!=null)observer.Dispose();
                 tray.Visible = false; tray.Dispose(); timer.Stop(); hoverOpen.Stop(); hoverClose.Stop();
             };
             timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(160) };
@@ -259,6 +277,7 @@ namespace CodexUsageMonitor
                         var copy=new UsageAttempt{Pre=r.Pre,Post=new Dictionary<string,object>(r.Post)};
                         copy.Post["utc"]=DateTime.UtcNow.AddMinutes(-(++delay)).ToString("o");
                         copy.Price=prices.Cost(copy);
+                        if(copy.Pre!=null && copy.Duration>0)copy.Timing=new ResponseTiming{FirstMs=820+(delay-1)*35,Observed=true};
                         return copy;
                     }).ToList();
                     demoBook.Summarize();
@@ -333,8 +352,8 @@ namespace CodexUsageMonitor
             if(now>=nextSync && !demo)Synchronize(false);
             if (now >= nextImport)
             {
-                nextImport = now.AddSeconds(2);
-                if (Load(false) && panel != null && panel.IsVisible && !Searching()) Refresh();
+                nextImport = now.AddMilliseconds(performance || observeFirst?250:2000);
+                if (HasSpoolEvent() && Load(false) && panel != null && panel.IsVisible && !Searching()) Refresh();
             }
             if (!demo && now >= nextHostCheck)
             {
@@ -382,11 +401,18 @@ namespace CodexUsageMonitor
                     if (panel != null && panel.IsVisible && !Searching()) Refresh();
                 }
             }
-            string summary = CapsuleText();
+            ObservePerformance(foreground==target?target:IntPtr.Zero,conversation.Focus.ThreadId);
+            if(now>=nextPerformance || lastPerformanceThread!=conversation.Focus.ThreadId)
+            {
+                nextPerformance=now.AddMilliseconds(250);
+                lastPerformanceThread=conversation.Focus.ThreadId;
+                DrawPerformance(performancePanel,PrimaryRow(Book(lastPerformanceThread)),compactBar);
+            }
+            string summary = CapsuleText(compactBar);
             label.Foreground=CapsuleColor();
             if (label.Text != summary)
             {
-                label.Text = summary;label.ToolTip=summary;
+                label.Text = summary;label.ToolTip=compactBar?CapsuleText():summary;
                 var glow=new System.Windows.Media.Animation.DoubleAnimation(.65,1,TimeSpan.FromMilliseconds(350));
                 glow.FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop;
                 label.BeginAnimation(UIElement.OpacityProperty,glow);
@@ -394,8 +420,8 @@ namespace CodexUsageMonitor
                 capsuleShell.Background = CapsuleBackground(running);
                 capsuleShell.BorderBrush = running ? Brush("#4BBBA2") : Brush("#394B68");
             }
-            bool canPlace = show && now>=hiddenUntil && WindowAnchor.Place(capsule, target, true,extraLeft);
-            if (canPlace && !placed) { capsule.Show(); WindowAnchor.Place(capsule, target, true,extraLeft); }
+            bool canPlace = show && now>=hiddenUntil && WindowAnchor.Place(capsule, target, true,extraLeft,FitCapsule);
+            if (canPlace && !placed) { capsule.Show(); WindowAnchor.Place(capsule, target, true,extraLeft,FitCapsule); }
             if (!canPlace && placed) capsule.Hide();
             if (!demo && !show && panelPreview) HidePanel();
             placed = canPlace;
@@ -427,6 +453,12 @@ namespace CodexUsageMonitor
             Application.Current.Shutdown();
         }
 
+        private bool HasSpoolEvent()
+        {
+            try{return Directory.EnumerateFiles(spool,"*.evt").Any();}
+            catch(IOException){return true;}
+            catch(UnauthorizedAccessException){return true;}
+        }
         private bool Load(bool force)
         {
             try
@@ -435,6 +467,7 @@ namespace CodexUsageMonitor
                 if (count==0 && (!force || tracking!=null)) return false;
                 if (demo) Seed();
                 attempts = ledger.Attempts(prices);
+                if(timings!=null)foreach(var row in attempts)timings.Restore(row);
                 Reconcile();
                 if (tracking == null) conversation.Update(ledger.RecentConversation(), attempts);
                 else conversation.ShowVisible(visibleThread, attempts);
@@ -604,7 +637,7 @@ namespace CodexUsageMonitor
             if(index==5)conversationTag.Text="账户额度   /   API 等值估算";
             if(index==7 && insight==3 && reviewGlobal)conversationTag.Text="全局核对   /   按请求时间";
             if(index==3 && drill!=null)conversationTag.Text="全局明细   /   "+drill;
-            if(prices.Current)conversationTag.Text="当前价试算  /  "+conversationTag.Text;
+            if(prices.Current)conversationTag.Text=(index==5?"按历史价  /  ":"当前价试算  /  ")+conversationTag.Text;
             switch(index)
             {
                 case 0: content[index].Content=Dashboard();break;
@@ -730,6 +763,21 @@ namespace CodexUsageMonitor
             preview.Arrange(new Rect(bar));
             preview.UpdateLayout();
             Render(preview,bar,"capsule.png");
+            if(requireFixtures)
+            {
+                var previous=slots;
+                slots=new[]{1,2,6,7};
+                var extended=CreateCapsule();extended.Resources=ControlTheme();
+                foreach(int width in new[]{560,430})
+                {
+                    var w=FitCapsule(width);
+                    if(w<=0 || w>width)throw new InvalidDataException("Capsule does not fit");
+                    var shape=new Size(w,30);
+                    extended.Measure(shape);extended.Arrange(new Rect(shape));extended.UpdateLayout();
+                    Render(extended,shape,"five-"+width+".png");
+                }
+                slots=previous;compactBar=false;
+            }
             var panelRoot = BuildPanel();
             Size size = new Size(884, 662);
             var report = new List<string>();

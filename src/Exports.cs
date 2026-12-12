@@ -54,7 +54,7 @@ namespace CodexUsageMonitor
         }
         private IEnumerable<object[]> RawReport(IEnumerable<HistoryThread> source,bool detail)
         {
-            if(detail)yield return new object[]{"对话","对话 ID","时间 "+Zone,"轮次","模型","代理","状态","输入","缓存读取","缓存写入","输出","推理","Token","API 估值 USD","未缓存输入 USD","缓存读取 USD","缓存写入 USD","输出 USD","档位","强度","耗时(秒)","来源","响应 ID","备注","项目","核对状态","缓存净节省 USD","计价依据","匹配方式","核对原因"};
+            if(detail)yield return new object[]{"对话","对话 ID","时间 "+Zone,"轮次","模型","代理","状态","输入","缓存读取","缓存写入","输出","推理","Token","API 估值 USD","未缓存输入 USD","缓存读取 USD","缓存写入 USD","输出 USD","档位","强度","耗时(秒)","来源","响应 ID","备注","项目","核对状态","缓存净节省 USD","计价依据","匹配方式","核对原因","平均输出 Token/s","首字延迟 ms","首字来源","计时备注"};
             else yield return new object[]{"对话","对话 ID","项目","创建 "+Zone,"更新 "+Zone,"已归档","累计 Token","有明细 Token","已计价 Token","请求数","API 估值 USD","覆盖情况","关联子代理 USD（单列）"};
             foreach(var b in source)
             {
@@ -70,7 +70,7 @@ namespace CodexUsageMonitor
                     yield return new object[]{TitleOf(r),r.Thread,r.Time.ToOffset(DisplayZone).ToString("yyyy-MM-dd HH:mm:ss",Format),r.Turn,r.Model,r.Agent,r.Status,
                         r.Input,r.Cached,Ledger.Number(r.Post,"cacheWrite"),r.Output,r.Reasoning,r.Total,r.Price,
                         paid?(decimal?)r.InputPrice:null,paid?(decimal?)r.CachedPrice:null,paid?(decimal?)r.WritePrice:null,paid?(decimal?)r.OutputPrice:null,
-                        r.Band,r.Effort,r.Duration,r.Origin,r.Response,r.Thread!=b.Id?"关联子代理，单列":"",ProjectOf(r),r.Reason,paid?(decimal?)r.NetSaved:null,r.Basis,Ledger.Text(r.Post,"match"),r.Issue};
+                        r.Band,r.Effort,r.Duration,r.Origin,r.Response,r.Thread!=b.Id?"关联子代理，单列":"",ProjectOf(r),r.Reason,paid?(decimal?)r.NetSaved:null,r.Basis,Ledger.Text(r.Post,"match"),r.Issue,ResponseTiming.Throughput(r),ResponseTiming.First(r),ResponseTiming.Source(r),ResponseTiming.Missing(r)};
                 }
             }
         }

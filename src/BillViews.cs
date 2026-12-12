@@ -140,6 +140,11 @@ namespace CodexUsageMonitor
             var info=new StackPanel();
             info.Children.Add(Pair(Strong("API 估值  ·  "+PriceOf(r),14,Mint),Text(r.Origin+"    /    "+r.Band+"    /    推理强度 "+r.Effort,12,Muted)));
             info.Children.Add(Note((r.Basis??"无价格依据")+"     "+(Ledger.Text(r.Post,"match")??""),Muted));
+            var words=PerformanceText(r,false);
+            info.Children.Add(Pair(Text("响应   "+string.Join("     ",words)+"     总耗时 "+Seconds(r.Duration),13,Mint),
+                Text("首字来源  "+ResponseTiming.Source(r),12,Muted),6));
+            string missing=ResponseTiming.Missing(r);
+            if(missing.Length>0)info.Children.Add(Note(missing,Muted));
             if(r.Price.HasValue)
             {
                 var amounts=new UniformGrid {Columns=4,Margin=new Thickness(0,8,0,0)};
