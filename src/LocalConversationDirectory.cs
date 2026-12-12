@@ -19,7 +19,7 @@ namespace CodexUsageMonitor
 
         internal long? Tokens { get; private set; }
 
-        internal string Find(string title)
+        internal string Find(string title,string hint=null)
         {
             Tokens = null;
             if (title == null) { Diagnostic = "title-unavailable"; return null; }
@@ -33,7 +33,7 @@ namespace CodexUsageMonitor
                 }
                 string reason;
                 long? total;
-                string id = LocalTitleIndex.Resolve(desktopIndexPath, indexPath, title, out total, out reason);
+                string id = LocalTitleIndex.Resolve(desktopIndexPath, indexPath, title, out total, out reason,hint);
                 Tokens = total;
                 Diagnostic = reason;
                 return id;

@@ -192,6 +192,7 @@ namespace CodexUsageMonitor
         internal string Origin { get { return Ledger.Text(Post ?? Pre,"origin") ?? "实时钩子"; } }
         internal string Effort { get { return Ledger.Text(Post ?? Pre,"effort") ?? "未知"; } }
         internal string Reason = "缺少用量";
+        internal string Basis;
         internal string Band = "";
         internal string PriceLabel { get { return Price.HasValue ? "$"+Price.Value.ToString("0.0000##",CultureInfo.InvariantCulture) : Running ? "进行中" : Reason; } }
         internal string Project { get { return Ledger.Text(Post ?? Pre, "project") ?? "未知项目"; } }
@@ -240,7 +241,7 @@ namespace CodexUsageMonitor
         }
     }
 
-    internal sealed class Prices
+    internal sealed partial class Prices
     {
         private readonly Dictionary<string, object> models;
         internal readonly string AsOf;
@@ -259,26 +260,31 @@ namespace CodexUsageMonitor
             if (value == null) return null;
             return Convert.ToDecimal(value, CultureInfo.InvariantCulture);
         }
-        internal decimal? Cost(UsageAttempt item)
+        private decimal? Calculate(UsageAttempt item,RateRule rule,bool flat)
         {
             if (!item.Input.HasValue || !item.Output.HasValue || !item.Cached.HasValue || item.Cached > item.Input) return null;
             long write = item.Written;
             if(!item.ValidSplit) return null;
             if (item.Cached + write > item.Input) return null;
             item.Reason = "缺少单价";
-            var rates = Ledger.Get(models, item.Model) as Dictionary<string, object>;
+            var rates = Ledger.Get(models, rule==null||flat?item.Model:rule.Alias) as Dictionary<string, object>;
             string tier = item.Tier ?? "standard";
             if (tier == "priority") tier = "fast";
             if (tier == "default" || tier == "auto") tier = "standard";
             item.Band = (item.Tier == null ? "默认标准档" : tier);
             var band = Ledger.Get(rates, tier) as Dictionary<string, object>;
-            if (item.Input > longThreshold && object.Equals(Ledger.Get(rates, "long_context"), true))
+            if(flat){item.Band="自定义统一档";band=rule.Rates();}
+            else if (item.Input > longThreshold && object.Equals(Ledger.Get(rates, "long_context"), true))
             {
                 item.Band += " · 长上下文";
                 band = Ledger.Get(band, "long") as Dictionary<string, object>;
             }
             var inputRate = Rate(band, "input"); var outputRate = Rate(band, "output");
             var cachedRate = Rate(band, "cached_input"); var writeRate = Rate(band, "cache_write");
+            if(rule!=null)
+            {
+                inputRate*=rule.Factor;outputRate*=rule.Factor;cachedRate*=rule.Factor;writeRate*=rule.Factor;
+            }
             if (inputRate == null || outputRate == null || (item.Cached > 0 && cachedRate == null) || (write > 0 && writeRate == null)) return null;
             item.InputPrice=(item.Input.Value-item.Cached.Value-write)*inputRate.Value/1000000m;
             item.CachedPrice=item.Cached.Value*(cachedRate??0)/1000000m;

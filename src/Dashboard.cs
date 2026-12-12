@@ -14,7 +14,7 @@ namespace CodexUsageMonitor
     {
         private static readonly string[] Ranges={"今天","昨天","近 7 天","近 30 天","本周","本月","全部","自定义"};
         private static readonly string[] RankTypes={"项目","模型","对话","子代理"};
-        private static readonly string[] Alerts={"全部请求","高费用","低缓存","失败","重试","缺少单价","疑似重复","全部异常"};
+        private static readonly string[] Alerts={"全部请求","高费用","低缓存","失败","重试","缺少单价","疑似重复","全部异常","缺少用量"};
         private static readonly string[] Orders={"时间倒序","费用最高","耗时最长","Token 最多"};
         private static DateTime Today {get{return DateTimeOffset.UtcNow.ToOffset(DisplayZone).Date;}}
         private static DateTime Local(UsageAttempt r){return r.Time.ToOffset(DisplayZone).DateTime;}
@@ -31,6 +31,8 @@ namespace CodexUsageMonitor
             // Each thread contributes its own rows once. Never flatten its descendants again here.
             all=books.Values.SelectMany(b=>b.Rows).Where(r=>r.Post!=null).ToList();
             totalsDate=Today;
+            ComputeBudgets();
+            recentBook=null;
             todayFee=Estimate(all.Where(r=>Local(r).Date==totalsDate).ToList());
         }
         private static DateTime StartOfWeek(DateTime d){return d.Date.AddDays(-((int)d.DayOfWeek+6)%7);}
@@ -65,7 +67,7 @@ namespace CodexUsageMonitor
         private string RangeLabel()
         {
             DateTime start,end;Bounds(out start,out end);
-            return (range==6?"全部历史":start.ToString("yyyy-MM-dd",Format)+" 至 "+end.AddDays(-1).ToString("yyyy-MM-dd",Format))+"  ·  UTC+08";
+            return (range==6?"全部历史":start.ToString("yyyy-MM-dd",Format)+" 至 "+end.AddDays(-1).ToString("yyyy-MM-dd",Format))+"  ·  "+Zone;
         }
         private void Drill(string title,Func<UsageAttempt,bool> filter,int alert)
         {
@@ -75,17 +77,18 @@ namespace CodexUsageMonitor
             ((ScrollViewer)((TabItem)tabs.Items[3]).Content).ScrollToHome();
             Refresh();
         }
-        private static bool IsAlert(UsageAttempt r,int type)
+        private bool IsAlert(UsageAttempt r,int type)
         {
             switch(type)
             {
-                case 1:return r.Price>=1m;
-                case 2:return r.Input>=1000 && r.Cached.HasValue && r.Cached<r.Input*.2;
+                case 1:return r.Price>=highFee;
+                case 2:return !r.Uncertain && r.Input>=minInput && r.ValidSplit && r.Cached<r.Input*(lowCache/100m);
                 case 3:return r.Status=="失败";
                 case 4:return Ledger.Number(r.Post??r.Pre,"attempt")>1;
                 case 5:return r.Reason=="缺少单价";
                 case 6:return r.Uncertain;
-                case 7:return Enumerable.Range(1,6).Any(i=>IsAlert(r,i));
+                case 8:return r.Post!=null && r.Reason=="缺少用量";
+                case 7:return IsAlert(r,8) || Enumerable.Range(1,6).Any(i=>IsAlert(r,i));
                 default:return true;
             }
         }
@@ -96,8 +99,16 @@ namespace CodexUsageMonitor
             var selectors=Horizontal();
             selectors.Children.Add(MenuChoice(globalProject,new[]{"全部项目"}.Concat(books.Values.Select(b=>b.Project).Distinct().OrderBy(p=>p)),
                 p=>{globalProject=p;rankPage=0;Refresh();}));
+            var reports=Segments(new[]{"概览","周报","月报"},overview,i=>{overview=i;Refresh();});
+            if(overview!=0)
+            {
+                view.Children.Add(Pair(selectors,reports));
+                PeriodReport(view,overview==2);
+                return view;
+            }
             selectors.Children.Add(MenuChoice(Ranges[range],Ranges,r=>{range=Array.IndexOf(Ranges,r);rankPage=0;bucket=range<2?0:range==6?3:1;rangeError=null;Refresh();}));
-            view.Children.Add(Toolbar("请求发生时间   /   "+RangeLabel(),selectors));
+            selectors.Children.Add(reports);
+            view.Children.Add(Pair(Truncated(RangeLabel(),13,Muted),selectors));
             if(range==7)
             {
                 var fields=Horizontal();

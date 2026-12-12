@@ -12,9 +12,16 @@ namespace CodexUsageMonitor
         private readonly string home;
         private readonly Prices prices;
         private Dictionary<string,MeterFile> files;
+        private readonly Dictionary<string,Tuple<string,List<UsageAttempt>,List<WindowSample>>> normalized=
+            new Dictionary<string,Tuple<string,List<UsageAttempt>,List<WindowSample>>>();
         private Dictionary<string,List<UsageAttempt>> parsed=new Dictionary<string,List<UsageAttempt>>();
         private string root,signature,zstd;
         internal int Changed,Failed;
+        internal void Reprice()
+        {
+            foreach(var row in parsed.Values.SelectMany(x=>x))
+                row.Price=prices.Cost(row);
+        }
         internal HistorySync(string folder, Prices prices) { home=folder; this.prices=prices; }
 
         private static string Allowed(string root,HistoryThread item,string path)
@@ -67,7 +74,7 @@ namespace CodexUsageMonitor
             return found;
         }
 
-        internal Dictionary<string,HistoryThread> Scan(bool force)
+        internal Dictionary<string,HistoryThread> Scan(bool force,string retry=null)
         {
             if(root==null)
                 using(var directory=new LocalConversationDirectory(home))root=Path.GetFullPath(directory.IndexHome()).TrimEnd('\\');
@@ -80,12 +87,13 @@ namespace CodexUsageMonitor
             var catalog=Ledger.Catalog(root);
             var discovered=Discover(root,catalog);
             Changed=Failed=0;
-            using(var db=new Ledger(Path.Combine(home,"history-v5.sqlite")))
+            using(var db=new Ledger(Path.Combine(home,"history-v6.sqlite")))
             {
                 if(files==null)files=db.RestoreMeters();
                 foreach(var item in catalog)
                 {
 
+                    var revisions=new List<string>();
                     try
                     {
                         List<string> parts;
@@ -97,10 +105,11 @@ namespace CodexUsageMonitor
                             MeterFile file;
                             files.TryGetValue(key,out file);
                             var f=new FileInfo(path);
-                            string stamp=f.CreationTimeUtc.Ticks+".v5."+f.LastWriteTimeUtc.Ticks+"."+f.Length;
+                            string stamp=f.CreationTimeUtc.Ticks+".v6."+f.LastWriteTimeUtc.Ticks+"."+f.Length;
+                            if(item.Id==retry)file=null;
                             if(file==null || stamp!=file.Stamp)
                             {
-                                bool reset=path.EndsWith(".zst") || file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(f.CreationTimeUtc.Ticks+".v5.");
+                                bool reset=path.EndsWith(".zst") || file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(f.CreationTimeUtc.Ticks+".v6.");
                                 if(reset)file=new MeterFile();
                                 file.Append(path,item,f.Length,zstd);
                                 file.Stamp=stamp;
@@ -122,13 +131,27 @@ namespace CodexUsageMonitor
                                 }
                                 parsed[key]=list;
                             }
+                            revisions.Add(key+"@"+file.Stamp);
+                            item.Samples.AddRange(file.Samples);
                             item.Rows.AddRange(list);
                             if(item.Child && item.Parent==null)item.Parent=list.Select(r=>ConversationFocus.NormalizeThreadId(r.Session)).FirstOrDefault(x=>x!=null && x!=item.Id);
                         }
                     }
                     catch(NotSupportedException){item.Error="缺少 Zstandard 解码器";Failed++;}
                     catch(Exception) { item.Error="同步失败，将重试";Failed++; }
-                    item.Rows=Normalize(item.Rows);
+                    string revision=string.Join(";",revisions);
+                    Tuple<string,List<UsageAttempt>,List<WindowSample>> hit;
+                    if(item.Id!=retry && normalized.TryGetValue(item.Id,out hit) && hit.Item1==revision)
+                    {
+                        item.Rows=hit.Item2;
+                        item.Samples=hit.Item3;
+                    }
+                    else
+                    {
+                        item.Samples=item.Samples.OrderBy(x=>x.Stamp).GroupBy(x=>new{x.Stamp,x.Used,x.Limit,x.Compact}).Select(g=>g.First()).ToList();
+                        item.Rows=Normalize(item.Rows);
+                        normalized[item.Id]=Tuple.Create(revision,item.Rows,item.Samples);
+                    }
                     item.File=null;
                 }
             }
@@ -181,7 +204,7 @@ namespace CodexUsageMonitor
                 HistoryThread src;
                 if(!catalog.TryGetValue(id,out src))src=new HistoryThread {Id=id,Project=grouped[id].First().Project,Title="对话 "+id.Substring(0,Math.Min(8,id.Length)),Child=grouped[id].First().Agent=="子代理",Parent=grouped[id].First().Session};
                 var book=new HistoryThread {Id=id,Title=src.Title,Total=src.Total,Child=src.Child,Project=src.Project,Parent=src.Parent,Model=src.Model,
-                    Created=src.Created,Updated=src.Updated,Archived=src.Archived,Error=src.Error};
+                    Created=src.Created,Updated=src.Updated,Samples=src.Samples,Archived=src.Archived,Error=src.Error};
                 books[id]=book;
                 if(!grouped.Contains(id))
                 {
@@ -216,6 +239,7 @@ namespace CodexUsageMonitor
                     var post=new Record(hit.Post);
                     if(hook.Post!=null)foreach(var field in hook.Post)if(field.Value!=null)post[field.Key]=field.Value;
                     post["origin"]="历史 + 钩子";
+                    post["match"]=hit.Response!=null && hook.Response==hit.Response?"响应 ID 一致":"用量与时间匹配";
                     var merged=new UsageAttempt {Pre=hook.Pre,Post=post};
                     merged.Price=prices.Cost(merged);
                     book.Rows.Add(merged);

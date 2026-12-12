@@ -56,6 +56,94 @@ namespace CodexUsageMonitor
                 {"input",12000},{"cached",4000},{"cacheWrite",1000},{"output",1000},{"status","completed"}}};
             r.Price=prices.Cost(r);return r;
         }
+        private void CheckInsights(HistoryThread bill)
+        {
+            var snapshot=new {timestamp="2026-01-01T00:00:02Z",type="event_msg",payload=new {type="token_count",info=new{
+                model_context_window=16000,last_token_usage=new {input_tokens=12000,cached_input_tokens=4000,output_tokens=1000,total_tokens=13000},
+                total_token_usage=new {input_tokens=300000,total_tokens=350000}}}};
+            var cut=new {timestamp="2026-01-01T00:00:03Z",type="compacted",payload=new {message="must-not-persist"}};
+            var line=Ledger.Json.Serialize(snapshot);
+            var file=Path.Combine(home,"scope.jsonl");
+            File.WriteAllLines(file,new[]{line,line,Ledger.Json.Serialize(cut),line});
+            var meter=new MeterFile{Stamp="1"};
+            meter.Append(file,bill,new FileInfo(file).Length,null);
+            Expect(meter.Data.Count==1 && meter.Samples.Count==2 && meter.Samples[0].Level==80 && meter.Samples[0].Used==13000,"window snapshot and compaction dedup");
+            Expect(!Ledger.Json.Serialize(new {rows=meter.Data,samples=meter.Samples}).Contains("must-not-persist"),"no compaction body");
+            using(var db=new Ledger(Path.Combine(home,"roundtrip.sqlite")))
+            {
+                db.InitHistory();db.SaveMeter("test",meter);
+                var cache=db.RestoreMeters()["test"];
+                Expect(cache.Samples.Count==2 && cache.Samples.Last().Compact && cache.Samples[0].Limit==16000,"restored compact markers");
+                Expect(WindowSample.Latest(new HistoryThread{Samples=cache.Samples})==null,"reset on compact");
+            }
+            var window=Enumerable.Range(1,4).Select(i=>new WindowSample{Used=i*100,Limit=1000}).ToList();
+            Expect(WindowSample.Turns(window)==6 && new WindowSample{Used=95,Limit=100}.Level==95,"context projection");
+            window[2].Compact=true;Expect(WindowSample.Turns(window)==null,"projection resets");
+            var calls=new[]{Sample("x","A",0),Sample("x","B",60),Sample("x","C",120)};
+            var flow=Flow.Read(calls,calls.Last().Time,5);
+            Expect(flow.Tokens==7800 && flow.Hour==3.8736m && Flow.Read(calls,calls.First().Time,5).Hour==null,"rolling projection");
+            Expect(Flow.Read(calls,calls.Last().Time.AddMinutes(5),5).Fee==null,"expired speed");
+            Expect(Flow.Percentile(new double[]{1,4,2,3},.95)==4,"p95");
+            Expect(Level(80,100)==80 && Level(100,0)==0 && Level(null,10)==0 && Crossed("demo",50) && !Crossed("demo",50) && Crossed("demo",100),"budget suppression");
+            ReadOptions(new[]{"diagnosis=0.1,40,300","budgets=1,2,3,4,5,6,7","layout=350,12,75,20","contextAlert=on","budgetAlert=on"});
+            Expect(IsAlert(calls[0],1)&&IsAlert(calls[0],2)&&budgets[6]==7 && notifyContext && notifyBudget && BarWidth==350,"custom alerts");
+            ReadOptions(new[]{"diagnosis=1,20,1000","layout=0,12,100,0","slots=10,11,13,17"});
+            Expect(CapsuleText().Length>0 && !notifyBudget && !notifyContext,"new slots");
+            var row=bill.Rows.Single();
+            var rule=new RateRule{Model=row.Model,From="2026-01-02",Input=1,Read=.1m,Write=2,Output=5,Factor=2};
+            var path=Path.Combine(home,"custom-prices.json");
+            WriteSafe(path,Ledger.Json.Serialize(new[]{rule}));
+            var p=new Prices(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"prices.json"),home);
+            Expect(p.Warning==null && p.Rules.Count==1 && p.Cost(row)==.0268m,"dated price before");
+            rule.From="2026-01-01";p.Use(new List<RateRule>{rule});
+            Expect(p.Cost(row)==.0268m && row.Band=="自定义统一档","dated custom and multiplier");
+            rule.Factor=1;
+            Expect(p.Cost(row)==.0134m,"rule amount");
+            rule.Alias="gpt-6-sol";rule.Factor=2;
+            Expect(p.Cost(row)==.0536m,"mapped model");
+            rule.BuiltIn=true;Expect(p.Cost(row)==.0268m,"reset custom");
+            string source=Path.Combine(home,"updated-prices.json");
+            string history=Path.Combine(home,"pinned");
+            File.WriteAllText(source,Ledger.Json.Serialize(new {as_of="one",models=new Dictionary<string,object>{{row.Model,new {standard=new {input=2,cached_input=.2,output=10}}}}}));
+            var oldTable=new Prices(source,history);
+            Expect(oldTable.Cost(row)==.0268m,"first reference");
+            System.Threading.Thread.Sleep(25);
+            File.WriteAllText(source,Ledger.Json.Serialize(new {as_of="two",models=new Dictionary<string,object>{{row.Model,new {standard=new {input=4,cached_input=.4,output=20}}}}}));
+            var newTable=new Prices(source,history);
+            Expect(newTable.Cost(row)==.0268m && row.Basis.Contains("one"),"history frozen after catalog update");
+            newTable.Current=true;
+            Expect(newTable.Cost(row)==.0536m && row.Basis.Contains("two"),"current preview");
+            row.Price=prices.Cost(row);
+            var bad=Path.Combine(home,"bad.json");
+            File.WriteAllText(bad,"[{\"Model\":\"gpt-6-sol\",\"From\":\"2026-01-01\"}]");
+            bool rejected=false;
+            try{Prices.ReadRules(bad);}catch(InvalidDataException){rejected=true;}
+            Expect(rejected,"missing rates must not become free");
+            string ext=Path.Combine(home,"external-usage.json");
+            var item=new {source="dsh",task="sample",request="id",utc="2025-01-01T01:00:00Z",model="gpt-6-sol",input=12000,cached=4000,output=1000};
+            File.WriteAllText(ext,Ledger.Json.Serialize(new[]{item,item}));
+            var loaded=ExternalUsage.Read(ext,prices);
+            Expect(loaded.Count==1 && loaded.First().Value.Fee==.0268m,"external duplicate");
+            cny=true;
+            var report=Report(new[]{bill},true).ToList();
+            Expect(report[0].Length==report[1].Length && (decimal)report[1][report[1].Length-2]==.1876m,"converted totals and provenance");
+            cny=false;
+            var testRow=new {source="dsh",task="sample",request="id",utc="2025-01-01T01:00:00Z",model="gpt-6-sol",input=12000,cached=3000,output=1000};
+            File.WriteAllText(ext,Ledger.Json.Serialize(new object[]{item,testRow}));
+            rejected=false;try{ExternalUsage.Read(ext,prices);}catch(InvalidDataException){rejected=true;}
+            Expect(rejected,"conflicting external request");
+            redact=true;
+            var comparison=new List<object[]>{new object[]{"period","<script>example</script>"}};
+            foreach(var kind in new[]{"HTML","MD"})
+            {
+                var text=File.ReadAllText(Export(new[]{bill},true,kind,"report",comparison));
+                Expect(text.Contains("period") && !text.Contains("<script>") && !text.Contains(bill.Title),"period export "+kind);
+            }
+            var syncTest=new HistorySync(home,prices);
+            syncTest.Scan(true);
+            Expect(syncTest.Scan(true,bill.Id)[bill.Id].Rows.Count==1 && syncTest.Changed==1,"reparse only selected");
+            Console.WriteLine("PASS window, speed, alert, custom pricing, external requests, CNY, selective sync");
+        }
         private void CheckAccounting()
         {
             var root=new HistoryThread{Id="root",Total=26000,Project="P",Title="T"};
@@ -219,7 +307,7 @@ namespace CodexUsageMonitor
 
         internal static void TestBills()
         {
-            var root = Path.GetFullPath(Path.Combine("qa-05", "bills", Guid.NewGuid().ToString("N")));
+            var root = Path.GetFullPath(Path.Combine("qa-06", "bills", Guid.NewGuid().ToString("N")));
             const string a = DemoThread, b = "00000000-0000-4000-8000-000000000002";
             Fixture(root, a, b);
             var m = new Monitor(root, false);
@@ -263,6 +351,7 @@ namespace CodexUsageMonitor
                             throw new Exception("Empty " + format);
                 }
                 m.CheckRedaction(bill);
+                m.CheckInsights(bill);
                 m.CheckAccounting();
                 m.CheckQuota();
                 m.CheckScale();

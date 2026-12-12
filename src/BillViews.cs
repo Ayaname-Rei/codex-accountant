@@ -139,6 +139,7 @@ namespace CodexUsageMonitor
         {
             var info=new StackPanel();
             info.Children.Add(Pair(Strong("API 估值  ·  "+PriceOf(r),14,Mint),Text(r.Origin+"    /    "+r.Band+"    /    推理强度 "+r.Effort,12,Muted)));
+            info.Children.Add(Note((r.Basis??"无价格依据")+"     "+(Ledger.Text(r.Post,"match")??""),Muted));
             if(r.Price.HasValue)
             {
                 var amounts=new UniformGrid {Columns=4,Margin=new Thickness(0,8,0,0)};

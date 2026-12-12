@@ -13,7 +13,7 @@ namespace CodexUsageMonitor
 {
     internal sealed partial class Monitor
     {
-        private FrameworkElement ExportButtons(IEnumerable<HistoryThread> source,bool detail,string periodLabel=null)
+        private FrameworkElement ExportButtons(IEnumerable<HistoryThread> source,bool detail,string periodLabel=null,List<object[]> comparison=null)
         {
             var bar=Horizontal();
             var notice=Truncated("",11,Mint);
@@ -29,7 +29,7 @@ namespace CodexUsageMonitor
                 b.Click+=(s,e)=>{
                     try
                     {
-                        string saved=Export(source,detail,kind,periodLabel);
+                        string saved=Export(source,detail,kind,periodLabel,comparison);
                         notice.Text="已保存 · 打开目录";
                         if(kind=="MD")
                         {
@@ -52,10 +52,10 @@ namespace CodexUsageMonitor
             };
             return bar;
         }
-        private IEnumerable<object[]> Report(IEnumerable<HistoryThread> source,bool detail)
+        private IEnumerable<object[]> RawReport(IEnumerable<HistoryThread> source,bool detail)
         {
-            if(detail)yield return new object[]{"对话","对话 ID","时间 UTC+08","轮次","模型","代理","状态","输入","缓存读取","缓存写入","输出","推理","Token","API 估值 USD","未缓存输入 USD","缓存读取 USD","缓存写入 USD","输出 USD","档位","强度","耗时(秒)","来源","响应 ID","备注","项目","核对状态","缓存净节省 USD"};
-            else yield return new object[]{"对话","对话 ID","项目","创建 UTC+08","更新 UTC+08","已归档","累计 Token","有明细 Token","已计价 Token","请求数","API 估值 USD","覆盖情况","关联子代理 USD（单列）"};
+            if(detail)yield return new object[]{"对话","对话 ID","时间 "+Zone,"轮次","模型","代理","状态","输入","缓存读取","缓存写入","输出","推理","Token","API 估值 USD","未缓存输入 USD","缓存读取 USD","缓存写入 USD","输出 USD","档位","强度","耗时(秒)","来源","响应 ID","备注","项目","核对状态","缓存净节省 USD","计价依据","匹配方式"};
+            else yield return new object[]{"对话","对话 ID","项目","创建 "+Zone,"更新 "+Zone,"已归档","累计 Token","有明细 Token","已计价 Token","请求数","API 估值 USD","覆盖情况","关联子代理 USD（单列）"};
             foreach(var b in source)
             {
                 if(!detail)
@@ -70,8 +70,22 @@ namespace CodexUsageMonitor
                     yield return new object[]{TitleOf(r),r.Thread,r.Time.ToOffset(DisplayZone).ToString("yyyy-MM-dd HH:mm:ss",Format),r.Turn,r.Model,r.Agent,r.Status,
                         r.Input,r.Cached,Ledger.Number(r.Post,"cacheWrite"),r.Output,r.Reasoning,r.Total,r.Price,
                         paid?(decimal?)r.InputPrice:null,paid?(decimal?)r.CachedPrice:null,paid?(decimal?)r.WritePrice:null,paid?(decimal?)r.OutputPrice:null,
-                        r.Band,r.Effort,r.Duration,r.Origin,r.Response,r.Thread!=b.Id?"关联子代理，单列":"",ProjectOf(r),r.Reason,paid?(decimal?)r.NetSaved:null};
+                        r.Band,r.Effort,r.Duration,r.Origin,r.Response,r.Thread!=b.Id?"关联子代理，单列":"",ProjectOf(r),r.Reason,paid?(decimal?)r.NetSaved:null,r.Basis,Ledger.Text(r.Post,"match")};
                 }
+            }
+        }
+        private IEnumerable<object[]> Report(IEnumerable<HistoryThread> source,bool detail)
+        {
+            bool header=true;
+            foreach(var row in RawReport(source,detail))
+            {
+                if(!cny)yield return row;
+                else
+                {
+                    var amount=row[detail?13:10];
+                    yield return row.Concat(new object[]{header?(object)"API 估值 CNY":amount==null?null:(object)((decimal)amount*fx),header?(object)"USD/CNY":fx}).ToArray();
+                }
+                header=false;
             }
         }
         private static string Esc(string s) {return SecurityElement.Escape(new string(s.Where(c=>c>=32 || c=='\n').ToArray()));}
@@ -165,7 +179,7 @@ namespace CodexUsageMonitor
                     Sum(g,r=>r.Total),fee,fee.HasValue?(decimal?)g.Sum(r=>r.NetSaved):null};
             }
         }
-        private string Export(IEnumerable<HistoryThread> source,bool detail,string kind,string periodLabel=null)
+        private string Export(IEnumerable<HistoryThread> source,bool detail,string kind,string periodLabel=null,List<object[]> comparison=null)
         {
             string directory=Path.Combine(home,"Exports");
             Directory.CreateDirectory(directory);
@@ -176,10 +190,12 @@ namespace CodexUsageMonitor
             var usage=list.SelectMany(b=>detail?b.TaskRows:b.Rows).ToList();
             string scope=periodLabel??(detail?"所选对话与全部关联子代理":"筛选的对话累计值，关联子代理单列");
             var summary=new List<object[]>{
-                new object[]{"统计口径","数值"},new object[]{"范围",scope},new object[]{"价格快照",prices.AsOf},
+                new object[]{"统计口径","数值"},new object[]{"范围",scope},new object[]{"价格快照",prices.Label},
                 new object[]{"请求数",usage.Count},new object[]{"已定价",usage.Count(r=>r.Price.HasValue)},
                 new object[]{"Token（明细）",Sum(usage,r=>r.Total)},new object[]{"API 估值 USD",Estimate(usage)},
                 new object[]{"疑似重复（未计价）",usage.Count(r=>r.Uncertain)},new object[]{"脱敏",redact?"是":"否"}};
+            if(cny){summary.Add(new object[]{"USD/CNY",fx});summary.Add(new object[]{"API 估值 CNY",Estimate(usage)*fx});}
+            if(comparison!=null)summary.AddRange(comparison);
             using(var file=File.Open(path,FileMode.CreateNew,FileAccess.Write))
             {
                 if(kind=="Excel")
@@ -199,14 +215,19 @@ namespace CodexUsageMonitor
                     {
                         output.WriteLine("# Codex 用量摘要\n\n| 统计口径 | 数值 |\n|---|---:|");
                         foreach(var line in summary.Skip(1))
-                            output.WriteLine("| "+line[0]+" | "+(line[1]??"—")+" |");
+                            output.WriteLine("| "+line[0]+" | "+Esc(Convert.ToString(line[1]??"—",Format)).Replace("|","&#124;").Replace("\n"," ")+" |");
                         output.WriteLine();
                         output.WriteLine("API 价格估值仅供参考，未计价请求不计入金额。");
                     }
                     else if(kind=="CSV")foreach(var row in rows)output.WriteLine(string.Join(",",row.Select(Csv)));
                     else
                     {
-                        output.Write("<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>Codex 用量监控</title><style>body{background:#101318;color:#edf3ff;font:14px system-ui;margin:32px}table{border-collapse:collapse;white-space:nowrap}td,th{padding:12px;border-bottom:1px solid #324158;text-align:right}th{background:#20314e;color:#95e6da;position:sticky;top:0}tr:hover{background:#1c2a41}td:first-child{text-align:left;max-width:340px;overflow:hidden;text-overflow:ellipsis}</style><h1>Codex · "+Esc(scope)+"</h1><p>API 价格估算，未计价项留空。价格快照 "+Esc(prices.AsOf)+"</p><table>");
+                        output.Write("<!doctype html><html lang='zh-CN'><meta charset='utf-8'><title>Codex 用量监控</title><style>body{background:#101318;color:#edf3ff;font:14px system-ui;margin:32px}table{border-collapse:collapse;white-space:nowrap}td,th{padding:12px;border-bottom:1px solid #324158;text-align:right}th{background:#20314e;color:#95e6da;position:sticky;top:0}tr:hover{background:#1c2a41}td:first-child{text-align:left;max-width:340px;overflow:hidden;text-overflow:ellipsis}</style><h1>Codex · "+Esc(scope)+"</h1><p>API 价格估算，未计价项留空。价格快照 "+Esc(prices.Label)+"</p><table>");
+                        if(comparison!=null)
+                        {
+                            foreach(var line in comparison)output.Write("<tr><th>"+Esc((string)line[0])+"</th><td>"+Esc((string)line[1])+"</td></tr>");
+                            output.Write("</table><table>");
+                        }
                         string tag="th";
                         foreach(var row in rows)
                         {

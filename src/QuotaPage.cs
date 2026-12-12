@@ -72,7 +72,12 @@ namespace CodexUsageMonitor
                     }
                 }
             }
-            catch(Exception){quotaFailed=true;quotaMessage="刷新失败，快照仅供参考。请确认 Codex 已启动并登录。";}
+            catch(Exception error)
+            {
+                quotaFailed=true;
+                quotaMessage=(error is TimeoutException?"额度查询超时，请稍后重试。":error is System.IO.FileNotFoundException?"未找到运行中的 Codex 引擎。":
+                    error is UnauthorizedAccessException?"账户未登录或无权读取额度。":error is System.IO.InvalidDataException?"额度接口未返回可用窗口。":"额度服务暂不可用。")+"旧快照仅供参考。";
+            }
             finally
             {
                 nextQuota=DateTime.UtcNow.AddMinutes(4);
@@ -86,7 +91,7 @@ namespace CodexUsageMonitor
             if(!demo && autoQuota && now>=nextQuota && !refreshing)RefreshQuota();
             if(now<nextCountdown)return;
             nextCountdown=now.AddSeconds(20);
-            if(panel!=null && panel.IsVisible && (tabs.SelectedIndex==5 || (tabs.SelectedIndex==1 && quotaSample!=null)) && !Searching())Refresh();
+            if(panel!=null && panel.IsVisible && (tabs.SelectedIndex==5 || tabs.SelectedIndex==1 || tabs.SelectedIndex==7) && !Searching())Refresh();
         }
         private static string Interval(double minutes)
         {
@@ -138,7 +143,7 @@ namespace CodexUsageMonitor
         private StackPanel QuotaPage()
         {
             var v=View();
-            v.Children.Add(Toolbar("账户额度   /   UTC+08:00",QuotaButton()));
+            v.Children.Add(Toolbar("账户额度   /   "+Zone,QuotaButton()));
             var options=Horizontal();
             options.Children.Add(Toggle("每 4 分钟自动刷新    ",autoQuota,b=>{autoQuota=b;nextQuota=DateTime.MinValue;}));
             options.Children.Add(Toggle("低额度桌面提醒",notifyQuota,b=>notifyQuota=b));

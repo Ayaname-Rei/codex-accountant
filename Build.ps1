@@ -1,4 +1,4 @@
-param([string]$Out = 'build-0.5.0',[switch]$Test)
+param([string]$Out = 'build-0.6.0',[switch]$Test)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -15,21 +15,21 @@ try {
     if ($LASTEXITCODE) { throw 'Hook compilation failed' }
     Copy-Item LICENSE,packaging/Install.ps1,packaging/README.md,packaging/prices.json,packaging/PRICE-TABLE-LICENSE.txt -Destination $Out
     if ($Test) {
-        $null = New-Item -ItemType Directory -Path qa-05 -Force
-        & $compiler @options @wpf /main:CodexUsageMonitor.BillTests /out:qa-05\BillTests.exe @source probe\BillTests.cs
+        $null = New-Item -ItemType Directory -Path qa-06 -Force
+        & $compiler @options @wpf /main:CodexUsageMonitor.BillTests /out:qa-06\BillTests.exe @source probe\BillTests.cs
         if ($LASTEXITCODE) { throw 'Bill test compilation failed' }
-        & $compiler @options @wpf /main:CodexUsageMonitor.FollowTests /out:qa-05\FollowTests.exe @source probe\FollowTests.cs
+        & $compiler @options @wpf /main:CodexUsageMonitor.FollowTests /out:qa-06\FollowTests.exe @source probe\FollowTests.cs
         if ($LASTEXITCODE) { throw 'Test compilation failed' }
-        Copy-Item "$Out/prices.json" -Destination qa-05
-        & .\qa-05\FollowTests.exe
+        Copy-Item "$Out/prices.json" -Destination qa-06
+        & .\qa-06\FollowTests.exe
         if ($LASTEXITCODE) { throw 'Follow tests failed' }
-        & .\qa-05\BillTests.exe
+        & .\qa-06\BillTests.exe
         if ($LASTEXITCODE) { throw 'Bill tests failed' }
-        $proof = Join-Path $PWD 'qa-05\demo'
+        $proof = Join-Path $PWD 'qa-06\demo'
         & "$Out\CodexUsageMonitor.exe" --smoke $proof | Out-Null
         if ($LASTEXITCODE) { throw 'Render failed' }
         $result = Get-Content -LiteralPath "$proof/smoke-result.json" -Raw | ConvertFrom-Json
-        if ($result.source -ne 'synthetic' -or $result.panels.Count -ne 7) { throw 'Missing demo pages' }
+        if ($result.source -ne 'synthetic' -or $result.panels.Count -ne 8) { throw 'Missing demo pages' }
         $result
     }
 } finally { Pop-Location }

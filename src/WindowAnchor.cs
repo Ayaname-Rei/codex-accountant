@@ -105,7 +105,7 @@ namespace CodexUsageMonitor
                 GetWindowRect(window, out rect);
         }
 
-        internal static bool Place(Window capsule, IntPtr target, bool topmost)
+        internal static bool Place(Window capsule, IntPtr target, bool topmost,int extraLeft=0)
         {
             Rect frame;
             if (!Bounds(target, out frame)) return false;
@@ -114,7 +114,7 @@ namespace CodexUsageMonitor
             double scale = Math.Max(96, (int)GetDpiForWindow(target)) / 96.0;
             int width = (int)Math.Ceiling(capsule.Width * scale);
             int height = (int)Math.Ceiling(capsule.Height * scale);
-            int x = Math.Min(frame.Right, monitor.Work.Right) - (int)(212 * scale) - width;
+            int x = Math.Min(frame.Right, monitor.Work.Right) - (int)((212+extraLeft) * scale) - width;
             int y = Math.Max(frame.Top, monitor.Work.Top) + (int)(5 * scale);
             // Keep rendered controls and window chrome clear. Narrow windows use the tray.
             if (x < Math.Max(frame.Left, monitor.Work.Left) + (int)(305 * scale)) return false;

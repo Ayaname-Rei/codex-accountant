@@ -25,7 +25,8 @@ namespace CodexUsageMonitor
                 "M2 4H3 M7 4H16 M2 9H3 M7 9H16 M2 14H3 M7 14H16",
                 "M3 3V8H8 M3 8 A7 7 0 1 1 4 13 M10 5V10L13 12",
                 "M2 14 A8 8 0 1 1 16 14 M9 11 L13 6",
-                "M2 5H5 M9 5H16 M2 13H10 M14 13H16 M5 3H9V7H5Z M10 11H14V15H10Z"
+                "M2 5H5 M9 5H16 M2 13H10 M14 13H16 M5 3H9V7H5Z M10 11H14V15H10Z",
+                "M2 9 A7 7 0 1 0 16 9 A7 7 0 1 0 2 9 M5 9H7L9 5L11 12L13 9"
             };
             var row = Horizontal();
             var glyph = new ShapePath { Data = Geometry.Parse(icons[index]), Width = 18, Height = 18,
@@ -140,6 +141,20 @@ namespace CodexUsageMonitor
             if(book!=null && book.Children.Count>0)
                 top.Children.Add(Pair(Text("整个任务 · 含所有层级子代理",12,Violet),Value(Cost(Estimate(book.TaskRows)),16,Violet),8));
             view.Children.Add(hero);
+            if(book!=null)
+            {
+                var sample=WindowSample.Latest(book);
+                var live=Flow.Read(rows,DateTimeOffset.UtcNow,5);
+                var actions=Horizontal();
+                if(current.Reason=="ambiguous" && browsing!=null && current.Title==book.Title && !imported.ContainsKey(book.Id))
+                    actions.Children.Add(Link("绑定此对话",()=>Bind(book.Id)));
+                if(bound!=null)actions.Children.Add(Link("解除绑定",()=>Bind(null)));
+                actions.Children.Add(Link("任务树",()=>Inspect(1)));
+                actions.Children.Add(Link("核对",()=>Inspect(3)));
+                actions.Children.Add(Link("消耗分析",()=>Inspect(0),true));
+                view.Children.Add(Pair(Truncated("近 5 分钟  "+Speed(live)+"     ·     上下文约 "+Percent(sample==null?null:sample.Percent)+
+                    (budgets[2]>0?"     ·     日预算 "+Percent((double?)(todayFee*100/budgets[2])):""),13,sample!=null && sample.Level>0?Warm:Accent),actions,8));
+            }
             var trace=new StackPanel();
             var points=complete.Take(24).Reverse().ToList();
             trace.Children.Add(Pair(Strong("最近请求",14,Ink),Segments(new[]{"Token","费用"},traceMoney?1:0,i=>{traceMoney=i==1;Refresh();})));
@@ -181,7 +196,7 @@ namespace CodexUsageMonitor
             quota.Children.Add(QuotaView(true));
             var stream = new StackPanel();
             var official=Action("查询官方用量",false);
-            official.IsEnabled=book!=null && !demo && !readingOfficial;
+            official.IsEnabled=book!=null && !imported.ContainsKey(book.Id) && !demo && !readingOfficial;
             stream.Children.Add(Pair(Strong("对话核对",14,Ink),official));
             string message;
             stream.Children.Add(Note(book!=null && officialBills.TryGetValue(book.Id,out message)?message:"官方用量单独显示，不叠加到 API 估值。",Muted));
@@ -339,7 +354,7 @@ namespace CodexUsageMonitor
             view.Children.Add(details);
             view.Children.Add(Analysis(selected));
             view.Children.Add(TrendPanel(cache,2,period==1?0:period==0?3:1,false));
-            view.Children.Add(Note("含完整明细 "+cache.Count+" 次    ·    已定价 "+selected.Count(r=>r.Price.HasValue)+" / "+selected.Count+" 次请求    ·    统计时间 UTC+08:00",Muted));
+            view.Children.Add(Note("含完整明细 "+cache.Count+" 次    ·    已定价 "+selected.Count(r=>r.Price.HasValue)+" / "+selected.Count+" 次请求    ·    统计时间 "+Zone,Muted));
             return view;
         }
 
@@ -396,7 +411,7 @@ namespace CodexUsageMonitor
             }
             var head=new StackPanel();
             head.Children.Add(Pair(Truncated(filtered.Count+" 次  ·  "+Cost(Estimate(filtered))+"  ·  "+(drill??"含所有层级子代理"),14,Ink),filters));
-            head.Children.Add(Pair(Truncated("高费用 ≥ US$1    低缓存 < 20%（输入 ≥ 1,000）",12,Muted),options,7));
+            head.Children.Add(Pair(Truncated("高费用 ≥ US$"+highFee.ToString(Format)+"    低缓存 < "+lowCache+"%（输入 ≥ "+Num(minInput)+"）",12,Muted),options,7));
             head.Margin=new Thickness(0,0,0,9);
             view.Children.Add(head);
             if (filtered.Count==0)
@@ -478,6 +493,11 @@ namespace CodexUsageMonitor
         private StackPanel Settings()
         {
             var view=View();
+            view.Children.Add(Pair(Strong("设置",15,Ink),Segments(new[]{"显示与采集","预算与提醒","模型价格","备份与恢复"},settingPage,Configure)));
+            if(preferenceError!=null || prices.Warning!=null || settingsNotice!=null)view.Children.Add(Note(preferenceError??prices.Warning??settingsNotice,Warm));
+            if(settingPage==1){BudgetSettings(view);return view;}
+            if(settingPage==2){Pricing(view);return view;}
+            if(settingPage==3){Backup(view);return view;}
             var title=Section("标题栏胶囊");
             title.Children.Add(Toggle("显示对话费用",showCost,b=>{showCost=b;if(b)EnsureSlot(2); }));
             title.Children.Add(Toggle("显示模型调用次数",showCount,b=>{showCount=b;if(b)EnsureSlot(3); }));
@@ -489,6 +509,7 @@ namespace CodexUsageMonitor
                 BorderBrush=Brush("#394B68"),Background=CapsuleBackground(false),Padding=new Thickness(11,5,11,5),
                 Margin=new Thickness(0,12,0,2),HorizontalAlignment=HorizontalAlignment.Left });
             var follow=Section("自动跟随对话");
+            if(bound!=null)follow.Children.Add(Link("解除手动绑定",()=>Bind(null)));
             follow.Children.Add(Text(conversation.Focus.ThreadId==null ? current.State : "已匹配当前对话",14,conversation.Focus.ThreadId==null ? Warm : Mint));
             follow.Children.Add(Note(conversation.Focus.ThreadId==null || scopeError ? EmptyHint() :
                 "切换对话后自动更新。重名或标题缺失时暂停显示，避免混入其他对话。",Muted));
@@ -509,6 +530,7 @@ namespace CodexUsageMonitor
             bottom.Margin=new Thickness(0,12,0,6);
             view.Children.Add(bottom);
             view.Children.Add(Note(preferenceError ?? issue ?? "点击面板外部或按 Esc 收起。钩子权限可在 Codex 设置中管理。",preferenceError!=null || issue!=null ? Warm : Muted));
+            LayoutSettings(view);
             return view;
         }
     }

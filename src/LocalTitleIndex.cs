@@ -39,13 +39,21 @@ namespace CodexUsageMonitor
 
         // Desktop can rename a conversation without changing threads.title.
         // The last desktop label wins for each ID. Never pick the newest of two matches.
-        internal static string Resolve(string names, string database, string title, out long? total, out string reason)
+        internal static string Resolve(string names, string database, string title, out long? total, out string reason,string hint=null)
         {
             total = null;
             reason = "index-unavailable";
             if (!File.Exists(names) || !File.Exists(database) || string.IsNullOrWhiteSpace(title)) return null;
             var labels=Labels(names);
-            string id = null;
+            string id=ConversationFocus.NormalizeThreadId(hint);
+            if(id!=null)
+            {
+                string known;
+                bool matches=labels.TryGetValue(id,out known)?known==title:Read(database,"SELECT id FROM threads WHERE title=?1 COLLATE BINARY",title).Contains(id);
+                if(!matches){reason="no-match";return null;}
+            }
+            else
+            {
             foreach (var pair in labels)
             {
                 if (!string.Equals(pair.Value, title, StringComparison.Ordinal)) continue;
@@ -60,6 +68,7 @@ namespace CodexUsageMonitor
                 id = candidate;
             }
             if (id == null) { reason = "no-match"; return null; }
+            }
             var values = Read(database, "SELECT CAST(tokens_used AS TEXT) FROM threads WHERE id=?1", id);
             if (values.Count != 1) { reason = "missing-id"; return null; }
             long value;

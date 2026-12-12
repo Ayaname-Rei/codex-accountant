@@ -30,7 +30,7 @@ namespace CodexUsageMonitor
         internal static QuotaSample Fetch()
         {
             var path=FindEngine();
-            if(path==null)throw new InvalidOperationException();
+            if(path==null)throw new FileNotFoundException();
             using(var server=new Process {StartInfo=new ProcessStartInfo(path,"app-server --listen stdio://"){
                 UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
                 CreateNoWindow=true }})
@@ -42,7 +42,7 @@ namespace CodexUsageMonitor
                 try
                 {
                     Send(server,Ledger.Json.Serialize(new {id=1,method="initialize",@params=new {
-                        clientInfo=new {name="codex-usage-monitor",version="0.5.0"},capabilities=new {explicitGatewayOauth=true}}}));
+                        clientInfo=new {name="codex-usage-monitor",version="0.6.0"},capabilities=new {explicitGatewayOauth=true}}}));
                     Receive(server,clock,1);
                     Send(server,Ledger.Json.Serialize(new {method="initialized"}));
                     Send(server,Ledger.Json.Serialize(new {id=2,method="account/rateLimits/read"}));
@@ -93,7 +93,14 @@ namespace CodexUsageMonitor
                 var data = Ledger.Json.DeserializeObject(read.Result) as Dictionary<string, object>;
                 if (Ledger.Number(data, "id") != id) continue;
                 var result = Ledger.Get(data, "result") as Dictionary<string, object>;
-                if (result == null) throw new InvalidDataException();
+                if(result==null)
+                {
+                    var error=Ledger.Get(data,"error") as Dictionary<string,object>;
+                    var message=Ledger.Text(error,"message")??"";
+                    if(Ledger.Number(error,"code")==401 || message.IndexOf("not logged in",StringComparison.OrdinalIgnoreCase)>=0 ||
+                        message.IndexOf("unauthorized",StringComparison.OrdinalIgnoreCase)>=0)throw new UnauthorizedAccessException();
+                    throw new InvalidDataException();
+                }
                 return result;
             }
             throw new TimeoutException();

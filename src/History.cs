@@ -18,6 +18,7 @@ namespace CodexUsageMonitor
         internal long Total, Created, Updated;
         internal List<UsageAttempt> Rows = new List<UsageAttempt>();
         internal List<UsageAttempt> Children = new List<UsageAttempt>();
+        internal List<WindowSample> Samples=new List<WindowSample>();
         internal long Measured, Priced;
         internal int Doubtful;
         internal string ProjectKey;
@@ -44,7 +45,7 @@ namespace CodexUsageMonitor
         }
         internal string Date(long seconds)
         {
-            return seconds>0 && seconds<4102444800L ? DateTimeOffset.FromUnixTimeSeconds(seconds).ToOffset(TimeSpan.FromHours(8)).ToString("yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture) : "未知";
+            return seconds>0 && seconds<4102444800L ? DateTimeOffset.FromUnixTimeSeconds(seconds).ToOffset(Monitor.DisplayZone).ToString("yyyy-MM-dd HH:mm",CultureInfo.InvariantCulture) : "未知";
         }
     }
 
@@ -126,6 +127,8 @@ namespace CodexUsageMonitor
                     var parsed=Json.DeserializeObject(Field(values,3)) as Record;
                     var file=new MeterFile { Stamp=Field(values,1),Offset=IntField(values,2),Model=Text(parsed,"model"),Effort=Text(parsed,"effort"),
                         Turn=Text(parsed,"turn"),Tier=Text(parsed,"tier"),Previous=Text(parsed,"prev"),Explicit=Number(parsed,"explicit")==1,Invalid=Number(parsed,"invalid")==1 };
+                    foreach(var sample in (Ledger.Get(parsed,"windows") as object[]??new object[0]).Cast<Record>())
+                        file.Samples.Add(new WindowSample {Stamp=Number(sample,"Stamp").Value,Used=Number(sample,"Used"),Limit=Number(sample,"Limit"),Compact=object.Equals(Get(sample,"Compact"),true)});
                     file.Data.AddRange(((object[])Get(parsed,"rows")).Cast<Record>());
                     map[Field(values,0)]=file;
                 } catch(Exception) { /* Retry from the original meter on the next scan. */ }
@@ -135,7 +138,7 @@ namespace CodexUsageMonitor
         }
         internal void SaveMeter(string id,MeterFile file)
         {
-            string json=Json.Serialize(new { rows=file.Data,model=file.Model,turn=file.Turn,effort=file.Effort,tier=file.Tier,prev=file.Previous,
+            string json=Json.Serialize(new { windows=file.Samples,rows=file.Data,model=file.Model,turn=file.Turn,effort=file.Effort,tier=file.Tier,prev=file.Previous,
                 @explicit=file.Explicit?1:0,invalid=file.Invalid?1:0 });
             Execute("INSERT OR REPLACE INTO meter_cache VALUES("+Sql(id)+","+Sql(file.Stamp)+","+file.Offset+","+Sql(json)+");");
         }
@@ -144,11 +147,12 @@ namespace CodexUsageMonitor
     // The file cursor advances only at a full newline. Content and tool events are never deserialized.
     internal sealed class MeterFile
     {
+        internal List<WindowSample> Samples=new List<WindowSample>();
         internal long Offset;
         internal string Stamp, Model, Effort, Turn, Tier, Previous;
         internal bool Explicit, Invalid;
         internal List<Record> Data=new List<Record>();
-        private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
+        private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record|compacted)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
         private static readonly Regex MeterEvent=new Regex(@"^\s*""type""\s*:\s*""(token_count|thread_settings_applied)""",RegexOptions.Compiled);
         private static readonly Regex Context=new Regex(@"""(model|effort|turn_id|service_tier)""\s*:\s*""([A-Za-z0-9_.:-]{1,160})""",RegexOptions.Compiled);
         private static readonly string[] Fields={"input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens","cache_write_input_tokens","total_tokens"};
@@ -163,6 +167,13 @@ namespace CodexUsageMonitor
             Match m=Header.Match(line);
             if(!m.Success)return;
             string kind=m.Groups[2].Value;
+            DateTimeOffset when;
+            if(!DateTimeOffset.TryParse(m.Groups[1].Value,CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out when))return;
+            if(kind=="compacted")
+            {
+                Samples.Add(new WindowSample{Stamp=when.ToUnixTimeMilliseconds(),Compact=true});
+                return;
+            }
             if(kind=="turn_context")
             {
                 Effort=null; Turn=null;
@@ -189,8 +200,6 @@ namespace CodexUsageMonitor
                 Tier=Code(record,"service_tier")??Code(settings,"service_tier");
                 return;
             }
-            DateTimeOffset when;
-            if(!DateTimeOffset.TryParse(m.Groups[1].Value,CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out when))return;
             bool exact=kind=="token_usage_record";
             var info=Ledger.Get(record,"info") as Record;
             var usage=exact?Ledger.Get(record,"usage") as Record:Ledger.Get(info,"last_token_usage") as Record;
@@ -202,6 +211,11 @@ namespace CodexUsageMonitor
             {
                 var cumulative=Ledger.Get(info,"total_token_usage") as Record;
                 var marker=string.Join("/",Fields.Select(k=>Ledger.Number(usage,k)+"."+Ledger.Number(cumulative,k)));
+                long? limit=Ledger.Number(info,"model_context_window");
+                long? used=Ledger.Number(usage,"total_tokens")??(input+output);
+                if(marker==Previous && Samples.Count>0 && (Samples.Last().Compact || Samples.Last().Limit==limit))return;
+                if(used>=0 && used<=100000000000L)
+                    Samples.Add(new WindowSample{Stamp=when.ToUnixTimeMilliseconds(),Used=used,Limit=limit>0 && limit<=100000000000L?limit:null});
                 if(marker==Previous)return;
                 Previous=marker;
             }

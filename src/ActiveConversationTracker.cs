@@ -78,10 +78,10 @@ namespace CodexUsageMonitor
             }
         }
 
-        private static string Read(IntPtr window)
+        private static string Read(IntPtr window,out string hint)
         {
-            try { return DesktopConversationTitle.Read(window); }
-            catch (Exception) { return null; }
+            try { return DesktopConversationTitle.Read(window,out hint); }
+            catch (Exception) {hint=null;return null; }
         }
 
         private void Run()
@@ -90,6 +90,7 @@ namespace CodexUsageMonitor
             {
                 var last = ConversationSnapshot.Waiting;
                 int previous = -1;
+                string previousHint=null;
                 DateTime expires = DateTime.MinValue;
                 while (!stopping)
                 {
@@ -98,14 +99,16 @@ namespace CodexUsageMonitor
                     lock (gate) { window = target; version = generation; }
                     if (window != IntPtr.Zero)
                     {
-                        string title = Read(window);
-                        bool changed = previous != version || title != last.Title;
+                        string hint,check;
+                        string title = Read(window,out hint);
+                        bool changed = previous != version || title != last.Title || previousHint!=hint;
+                        previousHint=hint;
                         if (changed || DateTime.UtcNow >= expires)
                         {
                             if (changed) Publish(version, ConversationSnapshot.Waiting);
-                            string id = catalog.Find(title);
+                            string id = catalog.Find(title,hint);
                             last = new ConversationSnapshot(id, title, catalog.Tokens, catalog.Diagnostic);
-                            if (title != null && title != Read(window)) last = ConversationSnapshot.Waiting;
+                            if (title != null && (title != Read(window,out check) || hint!=check)) last = ConversationSnapshot.Waiting;
                             expires = DateTime.UtcNow.AddSeconds(2);
                         }
                         Publish(version, last);

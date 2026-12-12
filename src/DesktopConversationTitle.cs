@@ -26,8 +26,9 @@ namespace CodexUsageMonitor
             return Regex.Replace(value.Normalize(NormalizationForm.FormC).Trim(), @"\s+", " ");
         }
 
-        internal static string Read(IntPtr window)
+        internal static string Read(IntPtr window,out string hint)
         {
+            hint=null;
             if (window == IntPtr.Zero || !WindowAnchor.IsCodexWindow(window)) return null;
             var originalDpi = SetThreadDpiAwarenessContext(new IntPtr(-4));
             try
@@ -38,6 +39,7 @@ namespace CodexUsageMonitor
                 uint dpi = GetDpiForWindow(window);
                 if (windowBox.IsEmpty || dpi == 0) return null;
                 double scale = dpi / 96d;
+                var links=new HashSet<string>();
                 var candidates = new HashSet<string>(StringComparer.Ordinal);
                 var queue = new Queue<Node>();
                 queue.Enqueue(new Node { Element = root });
@@ -65,7 +67,12 @@ namespace CodexUsageMonitor
                         box.Width >= 34 * scale && box.Left >= left + 7 * scale && box.Left <= left + 39 * scale)
                     {
                         string label = Normalize(info.Name);
-                        if (label != null) candidates.Add(label);
+                        if (label != null)
+                        {
+                            candidates.Add(label);
+                            var id=ConversationFocus.ThreadIdFromLink(info.AutomationId)??ConversationFocus.NormalizeThreadId(info.AutomationId);
+                            if(id!=null)links.Add(id);
+                        }
                         // The button label already represents the title. Do not descend into it.
                         continue;
                     }
@@ -79,7 +86,8 @@ namespace CodexUsageMonitor
                     {
                         case "Codex": case "ChatGPT": case "New chat": case "New conversation":
                         case "新对话": case "新聊天": case "新建对话": case "新建聊天": return null;
-                        default: return title;
+                        default: if(links.Count==1)foreach(var id in links)hint=id;
+                                 return title;
                     }
                 }
                 return null;
