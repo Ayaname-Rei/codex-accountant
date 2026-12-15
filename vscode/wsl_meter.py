@@ -1,0 +1,320 @@
+"""Read Codex usage in the current WSL distribution. Only summaries go to VS Code."""
+import base64
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+DAY = 86400000
+ZONE = 8 * 3600000
+CACHE = {}
+
+
+def identity(home):
+    auth = json.loads((home / 'auth.json').read_bytes())
+    tokens = auth.get('tokens') or {}
+    payload = tokens['id_token'].split('.')[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + '==='))
+    profile = claims['https://api.openai.com/auth']
+    account = tokens.get('account_id') or profile['chatgpt_account_id']
+    user = profile.get('chatgpt_user_id') or profile.get('user_id')
+    if not account or not user:
+        raise ValueError('missing account')
+    email = claims.get('email') or ''
+    name, _, domain = email.partition('@')
+    display = (name[:2] + '***@' + domain + ' · ' if domain else '') + '账户尾号 ' + account[-6:]
+    if profile.get('chatgpt_plan_type'):
+        display += ' · ' + profile['chatgpt_plan_type'].upper()
+    return (account, user), display
+
+
+def cost(prices, model, tier, inp, cached, writes, out):
+    rates = prices['models'].get(model, {})
+    tier = {'priority': 'fast', 'default': 'standard'}.get(tier, tier)
+    rate = rates.get(tier or 'standard')
+    if not rate or inp + out == 0:
+        return None
+    if inp > prices['long_context_threshold'] and rate.get('long'):
+        rate = rate['long']
+    price = rate['input']
+    return ((inp - cached - writes) * price + cached * (rate.get('cached_input') or price)
+            + writes * (rate.get('cache_write') or price) + out * rate['output']) / prices['unit_tokens']
+
+
+def parse_session(path, owner, prices):
+    calls, limits = [], {}
+    model, tier, cwd, previous = '未知', None, None, None
+    gaps = 0
+    start_ordinal = 0
+    with path.open('rb') as stream:
+        for ordinal, raw in enumerate(stream):
+            # Subagent files may begin with a copy of their parent's token counters.
+            if ordinal < start_ordinal:
+                continue
+            # Skip messages, generated text and tool results.
+            if not any(key in raw[:160] for key in (b'"session_meta"', b'"turn_context"', b'"event_msg"')):
+                continue
+            if b'"event_msg"' in raw[:100] and not any(
+                    key in raw[:300] for key in (b'"token_count"', b'"thread_settings_applied"')):
+                continue
+            try:
+                event = json.loads(raw)
+                kind, data = event['type'], event['payload']
+                if kind == 'session_meta':
+                    ids = data.get('creator_account_id'), data.get('creator_user_id')
+                    if not all(ids):
+                        return [], {}, 0, 1
+                    if ids != owner:
+                        return [], {}, 0, 0
+                    start_ordinal = int(data.get('subagent_history_start_ordinal') or 0)
+                    cwd = os.path.normpath(data['cwd'])
+                    model = data.get('model') or model
+                elif kind == 'event_msg' and data.get('type') == 'thread_settings_applied':
+                    settings = data.get('thread_settings') or {}
+                    tier = settings.get('service_tier', tier)
+                    model = settings.get('model') or model
+                elif kind == 'turn_context':
+                    model = data.get('model') or model
+                    tier = data.get('service_tier') or tier
+                elif kind == 'event_msg' and data.get('type') == 'token_count' and cwd:
+                    at = int(datetime.fromisoformat(event['timestamp'].replace('Z', '+00:00')).timestamp() * 1000)
+                    rate = data.get('rate_limits') or {}
+                    if rate.get('limit_id') in (None, 'codex'):
+                        for window in (rate.get('primary'), rate.get('secondary')):
+                            if not window or window.get('window_minutes') not in (300, 10080):
+                                continue
+                            minutes = window['window_minutes']
+                            if window.get('resets_at') and window.get('used_percent') is not None:
+                                limits[minutes] = (at, int(window['resets_at']) * 1000, float(window['used_percent']))
+                    info = data.get('info') or {}
+                    last = info.get('last_token_usage')
+                    total = (info.get('total_token_usage') or {}).get('total_tokens')
+                    # A quota update often repeats the preceding usage snapshot.
+                    if not last or (total is not None and total == previous):
+                        continue
+                    previous = total
+                    inp, out = last['input_tokens'], last['output_tokens']
+                    count = last.get('total_tokens', inp + out)
+                    if count <= 0:
+                        continue
+                    cached = min(inp, last.get('cached_input_tokens', 0))
+                    writes = min(inp - cached, last.get('cache_write_input_tokens', 0))
+                    usd = cost(prices, model, tier, inp, cached, writes, out)
+                    calls.append(dict(at=at, cwd=cwd, model=model, tokens=count, input=inp,
+                                      cached=cached, output=out, usd=usd))
+            except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
+                gaps += 1
+                if cwd is None:
+                    break
+    return calls, limits, gaps, int(cwd is None)
+
+
+def records(home, owner, prices, start):
+    calls, limits, live = [], {}, set()
+    gaps = unknown = 0
+    for folder in ('sessions', 'archived_sessions'):
+        for path in (home / folder).rglob('rollout-*.jsonl*'):
+            try:
+                stat = path.stat()
+                if stat.st_mtime * 1000 < start or path.is_symlink():
+                    continue
+                if path.suffix != '.jsonl':
+                    gaps += 1
+                    continue
+                live.add(path)
+                key = (owner, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                # Never cache a file that is still being written in this clock tick.
+                if path not in CACHE or CACHE[path][0] != key or time.time_ns() - stat.st_mtime_ns < 1_000_000_000:
+                    CACHE[path] = key, parse_session(path, owner, prices)
+                items, windows, missing, unattributed = CACHE[path][1]
+                gaps += missing
+                unknown += unattributed
+                calls.extend(c for c in items if c['at'] >= start)
+                for minutes, snapshot in windows.items():
+                    if minutes not in limits or snapshot[0] > limits[minutes][0]:
+                        limits[minutes] = snapshot
+            except OSError:
+                gaps += 1
+    for path in CACHE.keys() - live:
+        del CACHE[path]
+    return sorted(calls, key=lambda c: c['at'], reverse=True), limits, gaps, unknown
+
+
+def charges(calls):
+    amounts = [c['usd'] for c in calls if c['usd'] is not None]
+    return dict(tokens=sum(c['tokens'] for c in calls), count=len(calls),
+                priced=len(amounts), usd=sum(amounts) if amounts or not calls else None)
+
+
+def period(calls):
+    summary = charges(calls)
+    for key in ('input', 'cached', 'output'):
+        summary[key] = sum(c[key] for c in calls)
+    groups = {}
+    for c in calls:
+        groups.setdefault(c['model'], []).append(c)
+    summary['models'] = sorted([dict(name=name, **charges(group)) for name, group in groups.items()],
+                               key=lambda m: m['tokens'], reverse=True)
+    summary['calls'] = [dict(at=c['at'], model=c['model'], tokens=c['tokens'], usd=c['usd'],
+                             status='已记录' if c['usd'] is not None else '未计价') for c in calls[:12]]
+    return summary
+
+
+def codex_binary():
+    root = Path.home()
+    arch = {'x86_64': 'x86_64', 'aarch64': 'aarch64'}[os.uname().machine]
+    versions = list(root.glob('.vscode-server/extensions/openai.chatgpt-*/bin/linux-' + arch + '/codex'))
+    versions.sort(key=lambda f: f.stat().st_mtime_ns, reverse=True)
+    versions.extend(root.glob('.npm-global/lib/node_modules/@openai/codex/node_modules/@openai/'
+                              'codex-linux-*/vendor/' + arch + '-*/bin/codex'))
+    for binary in versions + [Path('/usr/local/bin/codex'), Path('/usr/bin/codex')]:
+        if binary.is_file() and os.access(binary, os.X_OK):
+            return binary
+    raise FileNotFoundError('Codex')
+
+
+def fetch_limits(home, owner):
+    # Use Codex's own authentication and transport, never pass tokens in arguments.
+    def timeout(*_):
+        raise TimeoutError()
+
+    def rpc(method, params, seq=None):
+        msg = dict(method=method, params=params)
+        if seq is not None:
+            msg['id'] = seq
+        proc.stdin.write((json.dumps(msg) + '\n').encode())
+        proc.stdin.flush()
+        if seq is None:
+            return
+        for raw in proc.stdout:
+            reply = json.loads(raw)
+            if reply.get('id') == seq and 'method' not in reply:
+                return reply['result']
+        raise EOFError()
+
+    with subprocess.Popen([codex_binary(), 'app-server', '--stdio'], cwd=Path.home(),
+                          env={**os.environ, 'CODEX_HOME': str(home)}, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        previous = signal.signal(signal.SIGALRM, timeout)
+        signal.alarm(20)
+        try:
+            rpc('initialize', dict(clientInfo=dict(name='codex_accountant', title='Codex Accountant',
+                                                   version='0.2.0'), capabilities={}), 1)
+            rpc('initialized', {})
+            raw = rpc('account/rateLimits/read', {}, 2)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    if raw.get('accountId') != owner[0] or identity(home)[0] != owner:
+        raise ValueError('account mismatch')
+    limits = (raw.get('rateLimitsByLimitId') or {}).get('codex') or raw['rateLimits']
+    if limits.get('limitId') not in ('codex', None):
+        raise ValueError('wrong quota')
+    at = int(time.time() * 1000)
+    results = {}
+    for window in (limits.get('primary'), limits.get('secondary')):
+        if not window or window.get('windowDurationMins') not in (300, 10080):
+            continue
+        used = float(window['usedPercent'])
+        reset = int(window.get('resetsAt') or 0) * 1000
+        if 0 <= used <= 100 and (reset > at or (not reset and used == 0)):
+            results[window['windowDurationMins']] = (at, reset, used)
+    if not results:
+        raise ValueError('missing quota')
+    return results
+
+
+def quota(calls, minutes, snapshot, now, online=False, max_age=300000):
+    at, reset, used = snapshot
+    fresh = 0 <= now - at <= max_age and (reset > now or (not reset and used == 0))
+    start = reset - minutes * 60000
+    summary = charges([c for c in calls if reset and start <= c['at'] <= at])
+    spent = summary['usd']
+    remaining = max(0, min(100, 100 - used))
+    capacity = spent * 100 / used if fresh and 0 < used <= 100 and spent else None
+    return dict(minutes=minutes, at=at, reset=reset, remaining=remaining, fresh=fresh,
+                online=online, spent=spent, used=used, capacity=capacity,
+                left=capacity * remaining / 100 if capacity else None,
+                priced=summary['priced'], missing=summary['count'] - summary['priced'])
+
+
+def report(home, prices, folders, now, live=None, expected=None):
+    try:
+        owner, display = identity(home)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        CACHE.clear()
+        return {'error': '请在当前 WSL 中登录 Codex。此模式需要可识别的 ChatGPT 账户。'}
+    if expected and owner != expected:
+        return {'error': '账户已切换，请刷新以查看当前账户。'}
+    today = (now + ZONE) // DAY * DAY - ZONE
+    calls, limits, gaps, unknown = records(home, owner, prices, today - 29 * DAY)
+    # Account-wide quota always uses all projects, including when viewing one folder.
+    online = set()
+    for minutes, snapshot in (live or {}).items():
+        if minutes not in limits or snapshot[0] >= limits[minutes][0]:
+            limits[minutes] = snapshot
+            online.add(minutes)
+    windows = [quota(calls, m, limits[m], now, m in online) for m in sorted(limits)]
+    if folders:
+        roots = {os.path.normpath(f) for f in folders}
+        calls = [c for c in calls if c['cwd'] in roots]
+    periods = [period([c for c in calls if c['at'] >= today - (n-1) * DAY]) for n in (1, 7, 30)]
+    days = []
+    for n in range(6, -1, -1):
+        start = today - n * DAY
+        day = datetime.fromtimestamp((start + ZONE)/1000, timezone.utc).strftime('%m-%d')
+        days.append(dict(day=day, tokens=sum(c['tokens'] for c in calls if start <= c['at'] < start + DAY)))
+    warning = '已排除 %d 个无法确认所属账户的会话。' % unknown if unknown else ''
+    return dict(available=True, source='direct', account=display, distro=os.getenv('WSL_DISTRO_NAME'),
+                workspace=bool(folders), periods=periods, windows=windows, days=days, at=now,
+                last=calls[0]['at'] if calls else None, warning=warning, gaps=gaps)
+
+
+def main():
+    prices = json.loads(sys.stdin.buffer.readline())
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    previous_owner, live, failed = None, {}, False
+    for line in sys.stdin.buffer:
+        try:
+            request = json.loads(line)
+            now = int(time.time() * 1000)
+            try:
+                owner = identity(home)[0]
+            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+                owner = None
+            changed = owner != previous_owner
+            if changed:
+                previous_owner, live, failed = owner, {}, False
+            interval = request.get('quotaSeconds', 0)
+            result = report(home, prices, request['folders'], now, live, owner)
+            due = interval and (changed or request.get("scheduled"))
+            if owner and result.get('available') and (request.get('forceQuota') or due):
+                # Render local totals immediately while Codex checks the account.
+                print(json.dumps(dict(result, updating=True), allow_nan=False), flush=True)
+                try:
+                    live = fetch_limits(home, owner)
+                    failed = False
+                except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError,
+                        IndexError, OverflowError, subprocess.SubprocessError):
+                    failed = True
+                result = report(home, prices, request['folders'], int(time.time()*1000), live, owner)
+            result['quotaFailed'] = failed
+            result['quotaSeconds'] = interval
+        except OSError:
+            result = {'error': '无法访问当前 WSL 的 Codex 会话目录，请检查 ~/.codex/sessions。'}
+        except Exception:
+            result = {'error': '无法解析当前 WSL 的用量，请检查 Codex 计量记录。'}
+        print(json.dumps(result, allow_nan=False), flush=True)
+
+
+if __name__ == '__main__':
+    main()

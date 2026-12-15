@@ -30,7 +30,7 @@ cd codex-accountant
 
 ## VS Code 扩展
 
-使用 Node.js 20+ 和 PowerShell 7 执行 `./vscode/Package.ps1`，验证两个数据来源、工作区隔离和面板渲染。测试数据位于 qa-vscode 下。发布时只分发 dist 中的 VSIX 及校验文件，不提交本机目录或编辑器测试配置。
+使用 Node.js 20+、Python 3.9+ 和 PowerShell 7 执行 `./vscode/Package.ps1`，验证 Windows 数据来源、WSL 账户与工作区隔离、额度估算和面板渲染。测试使用合成数据。发布时只分发 dist 中的 VSIX 及校验文件，不提交本机目录或编辑器测试配置。
 
 ## 提交变更
 

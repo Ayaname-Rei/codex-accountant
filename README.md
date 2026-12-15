@@ -16,9 +16,9 @@
 
 ## VS Code 预览版
 
-[下载 VS Code 扩展 0.1.1](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.1.1) · [使用与构建说明](vscode/README.md)
+[下载 VS Code 扩展 0.2.0](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.2.0) · [使用与构建说明](vscode/README.md)
 
-支持 Windows x64 和 Remote - WSL 窗口。点击状态栏查看 Token、费用、5h 与每周剩余额度，或按工作区查看近 7 天、30 天的模型用量。默认只读桌面账本。WSL 窗口显示 Windows 侧记录，不包含仅存于 Linux 的计量数据。受信任窗口也可手动选择 Windows Codex 数据目录独立统计。
+在 Windows x64 上安装后，点击状态栏查看 Token、费用、5h 与每周额度的等效总额、已用和剩余金额。普通 Windows 窗口默认读取桌面账本，也可选择本地 Codex 目录。受信任的 Remote - WSL 窗口改为统计当前发行版内的 Codex 账户，默认每 2 分钟通过 Codex 在线查询额度。将 `codexAccountant.quotaRefreshSeconds` 设为 `0` 可关闭自动查询。受限 WSL 窗口暂停计量。
 
 ## 快速开始
 

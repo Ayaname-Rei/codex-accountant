@@ -9,11 +9,14 @@ try {
     if ($LASTEXITCODE) {throw 'Invalid extension script'}
     & node vscode/test.js
     if ($LASTEXITCODE) {throw 'Extension tests failed'}
+    & python -I -B -S vscode/test_wsl.py
+    if ($LASTEXITCODE) {throw 'WSL metering tests failed'}
     $null=New-Item -ItemType Directory -Force -Path dist
     $dest = "dist/$($package.name)-$($package.version)-win32-x64.vsix"
     $payload=[ordered]@{
         'package.json'='vscode/package.json'
         'extension.js'='vscode/extension.js'
+        'wsl_meter.py'='vscode/wsl_meter.py'
         'panel.html'='vscode/panel.html'
         'README.md'='vscode/README.md'
         'LICENSE.txt'='LICENSE'
@@ -53,6 +56,7 @@ try {
   <Default Extension="json" ContentType="application/json"/>
   <Default Extension="html" ContentType="text/html"/>
   <Default Extension="js" ContentType="application/javascript"/>
+  <Default Extension="py" ContentType="text/plain"/>
   <Default Extension="exe" ContentType="application/octet-stream"/>
   <Default Extension="txt" ContentType="text/plain"/>
   <Default Extension="md" ContentType="text/markdown"/>

@@ -80,28 +80,47 @@ try {
 assert.ok(proc.killed);
 console.log('PASS VS Code status bar, local transport, panel data, settings and cleanup');
 
-mode='summary';
+mode='quota';
 mock.env.remoteName='wsl';
-const index='D:\\Example';
-for(const trusted of [true,false]){
+const linux={...data,source:'direct',wsl:true,distro:'Demo',account:'test',quotaSeconds:120};
+listener({data:linux});
+assert.ok(controls.poll.textContent.includes('2 分钟'));
+for(const amount of ['$10.00','$4.00','$6.00'])assert.ok(JSON.stringify(controls.limits).includes(amount));
+const uri={scheme:'vscode-remote',authority:'wsl+Demo',path:'/home/demo/project A'};
+for(const [trusted,authority,enabled] of [[true,'wsl+Demo',true],[false,'wsl+Demo',false],[true,'wsl+bad/name',false]]){
     mock.workspace.isTrusted=trusted;
-    mock.workspace.workspaceFolders=[{uri:{scheme:'vscode-remote',path:'/mnt/d/tmp/project A'}}];
+    mock.workspace.workspaceFolders=[{uri:{...uri,authority}}];
     const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){}});
-    context.require=k=>k==='vscode'?mock:k==='node:child_process'?{spawn:()=>child}:require(k);
-    const isolated={...context,module:{exports:{}}};
+    let launch;
+    const reader={...fs,readFileSync:(name,encoding)=>fs.readFileSync(path.basename(name)==='prices.json'
+        ?path.join(__dirname,'..','packaging','prices.json'):name,encoding)};
+    const isolated={...context,module:{exports:{}},process:{platform:'win32',env:{SystemRoot:'C:\\Mock'}},
+        require:k=>k==='vscode'?mock:k==='node:fs'?reader:k==='node:child_process'?
+            {spawn:(...args)=>{launch=args;return child;}}:require(k)};
     vm.runInNewContext(fs.readFileSync(path.join(__dirname,'extension.js'),'utf8'),isolated);
     const rules=[];
     try{
         const api=isolated.module.exports.activate({extensionPath:__dirname,subscriptions:rules,
-            globalState:{get:()=>index},workspaceState:{get:()=>true}});
-        assert.deepEqual(JSON.parse(child.stdin.read().toString()),trusted?
-            {index,folders:['D:\\tmp\\project A']}:{index:null,folders:[]});
-        child.stdout.write(JSON.stringify(data)+'\n');
-        assert.ok(api.health().wsl && api.health().restricted===!trusted && bar.text.includes('Win'));
-        mock.workspace.workspaceFolders=[{uri:{scheme:'vscode-remote',path:'/home/test'}}];
+            globalState:{get:()=>'D:\\Example'},workspaceState:{get:()=>true}});
+        assert.ok(api.health().wsl && api.health().restricted===!trusted && bar.text.includes('WSL'));
+        if(!enabled){
+            commands.get('codexAccountant.refresh')();
+            assert.ok(!launch && bar.text.includes('warning'));
+            continue;
+        }
+        assert.equal(path.basename(launch[0]),'wsl.exe');
+        assert.deepEqual(Array.from(launch[1].slice(0,4)),['--distribution','Demo','--exec','/usr/bin/python3']);
+        assert.equal(launch[2].shell,false);
+        const [code,prices,request]=child.stdin.read().toString().split('\n');
+        assert.equal(code,fs.readFileSync(path.join(__dirname,'wsl_meter.py'),'base64'));
+        assert.ok(JSON.parse(prices).models);
+        assert.deepEqual(JSON.parse(request),{index:null,folders:[uri.path],quotaSeconds:120,forceQuota:false,scheduled:false});
+        child.stdout.write(JSON.stringify({...linux,updating:true})+'\n');
+        assert.ok(bar.tooltip.includes('正在查询'));
+        child.stdout.write(JSON.stringify(linux)+'\n');
+        assert.ok(api.health().available && bar.text.includes('≈$6.00'));
         commands.get('codexAccountant.refresh')();
-        if(trusted)assert.ok(bar.text.includes('warning'));
-        else assert.deepEqual(JSON.parse(child.stdin.read().toString()),{index:null,folders:[]});
+        assert.equal(JSON.parse(child.stdin.read().toString()).forceQuota,true);
     }finally{for(const sub of rules)sub?.dispose?.();}
 }
-console.log('PASS WSL: Windows UI host, mount mapping, no false Linux match, restricted ledger only');
+console.log('PASS WSL: native paths, trusted distribution, bundled meter, quota refresh and restricted mode');

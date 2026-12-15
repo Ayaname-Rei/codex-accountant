@@ -11,20 +11,39 @@ const compact = n => Intl.NumberFormat('en-US',{notation:'compact',maximumFracti
 const usd = n => n == null ? '—' : n > 0 && n < .01 ? '<$0.01' : '$' + n.toFixed(2);
 const label = m => m === 300 ? '5h' : '周';
 const wsl = () => vscode.env.remoteName==='wsl';
+const quotaSeconds = () => config().get('quotaRefreshSeconds',120);
 const restricted = () => !vscode.workspace.isTrusted;
+function wslDistro() {
+    const uris=[vscode.workspace.workspaceFile, ...(vscode.workspace.workspaceFolders || []).map(f=>f.uri),
+        vscode.window.activeTextEditor?.document.uri];
+    const remote=uris.find(uri=>uri?.scheme==='vscode-remote' && /^wsl\+/i.test(uri.authority));
+    return /^wsl\+([a-z0-9][a-z0-9_. -]{0,127})$/i.exec(remote?.authority)?.[1];
+}
+
 function folders() {
     if(restricted())return [];
     const roots=[];
     for(const {uri} of vscode.workspace.workspaceFolders || []) {
-        if(uri.scheme==='file')roots.push(uri.fsPath);
-        else if(wsl() && uri.scheme==='vscode-remote') {
-            // Only used as a project key. Never open a path supplied by the workspace.
-            const mount=/^\/mnt\/([a-z])(?:\/(.*))?$/i.exec(uri.path);
-            if(!mount || /[\\:\x00]/.test(uri.path) || uri.path.split('/').some(s=>s==='..'||s==='.'))return [];
-            roots.push(mount[1].toUpperCase()+':\\'+(mount[2]||'').replaceAll('/','\\'));
-        } else return [];
+        if(wsl() && uri.scheme==='vscode-remote' && uri.authority.toLowerCase()==='wsl+'+wslDistro()?.toLowerCase())
+            roots.push(uri.path);
+        else if(!wsl() && uri.scheme==='file')roots.push(uri.fsPath);
+        else return [];
     }
     return roots;
+}
+
+function launchMeter(ctx, distro) {
+    const options={cwd:ctx.extensionPath,windowsHide:true,shell:false,stdio:['pipe','pipe','ignore']};
+    const file=name=>path.join(ctx.extensionPath,name);
+    if(!distro)return spawn(file('CodexMeter.exe'),[],options);
+    // Send only the bundled reader and prices over stdin. No workspace code or shell.
+    const code=fs.readFileSync(file('wsl_meter.py'),'base64');
+    const prices=JSON.stringify(JSON.parse(fs.readFileSync(file('prices.json'),'utf8')));
+    const proc=spawn(path.join(process.env.SystemRoot,'System32','wsl.exe'),
+        ['--distribution',distro,'--exec','/usr/bin/python3','-I','-S','-u','-c',
+         'import sys,base64;exec(base64.b64decode(sys.stdin.buffer.readline()))'],options);
+    proc.stdin.write(code+'\n'+prices+'\n');
+    return proc;
 }
 
 function activate(ctx) {
@@ -35,8 +54,8 @@ function activate(ctx) {
     const file = name=>path.join(ctx.extensionPath,name);
     let index = ctx.globalState.get('index') || null;
     let project = ctx.workspaceState.get('project',false);
-    let child, timer, deadline, panel, state = {loading:true}, busy=false, disposed=false;
-    let reads=0, rendered=0;
+    let child, timer, quotaTimer, deadline, panel, state = {loading:true}, busy=false, disposed=false;
+    let reads=0, rendered=0, queued=null;
     function draw() {
         const mode = config().get('statusBar','summary');
         if (state.loading) {
@@ -47,24 +66,28 @@ function activate(ctx) {
             bar.tooltip=state.error || (restricted()?'未找到 Windows 桌面账本':'点击选择 Codex 数据来源');
         } else {
             const d=state.periods[0];
-            const scope=state.workspace?'工作区':wsl()?'WSL 窗口 · Windows 本机':'本机';
+            const scope=state.workspace?'工作区':wsl()?'WSL 当前账户':'本机';
             const limits=state.windows.filter(w=>w.fresh);
-            const quota=limits.map(w=>label(w.minutes)+' '+Number(w.remaining.toFixed(1))+'%').join(' · ');
+            const quota=limits.map(w=>label(w.minutes)+' '+Number(w.remaining.toFixed(1))+'%'+
+                (mode==='quota' && w.left!=null?' ≈'+usd(w.left):'')).join(' · ');
             const cost=usd(d.usd);
             const text=mode==='quota'?(quota || '额度待更新'):mode==='cost'?cost:
                 [compact(d.tokens)+' tok',cost,quota].filter(Boolean).join(' · ');
             bar.text='$(pulse) Codex '+text;
-            bar.tooltip=[scope+'今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
+            bar.tooltip=[...(wsl()?['WSL · '+state.distro+' · '+state.account]:[]),scope+'今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
                 '请求 '+d.count+' 次，已计价 '+d.priced+' 次',
-                ...limits.map(w=>label(w.minutes)+' 剩余 '+w.remaining.toFixed(1)+'%  ·  API 约 '+usd(w.left)),
+                ...limits.map(w=>label(w.minutes)+' 剩余 '+Number(w.remaining.toFixed(1))+'%  ·  '+
+                    (w.capacity==null?'等待有效用量':'API 剩余约 '+usd(w.left)+' / 总额约 '+usd(w.capacity))),
+                ...(state.updating?['正在查询 Codex 额度…']:state.quotaFailed?['在线查询失败，显示最近可用记录']:[]),
                 '点击查看用量面板'].join('\n');
         }
-        if(wsl())bar.text=bar.text.replace('Codex ', 'Codex · Win ');
+        if(wsl())bar.text=bar.text.replace('Codex', 'Codex · WSL');
         if(mode==='hidden')bar.hide();else bar.show();
         if(panel)panel.webview.postMessage({...state,wsl:wsl(),restricted:restricted(),revision:reads});
     }
     function stop() {
         clearTimeout(deadline);
+        queued=null;
         busy=false;
         const old=child;
         child=undefined;
@@ -75,39 +98,53 @@ function activate(ctx) {
         state={error:message};
         draw();
     }
-    function refresh() {
-        if(disposed || busy)return;
+    function refresh(mode='local') {
+        if(disposed)return;
+        if(busy){
+            if(wsl() && mode!=='local' && !state.updating)queued=mode;
+            return;
+        }
         if(process.platform!=='win32')return fail('此版本仅支持 Windows x64 本地扩展宿主。');
-        const sourceIndex=restricted()?null:index;
-        const local=sourceIndex && project ? folders() : [];
-        if(sourceIndex && project && !local.length)return fail('当前工作区无法映射到 Windows 目录，请在统计范围选择本机全部。');
+        if(wsl() && restricted())return fail('受限窗口已暂停读取 WSL 账户和用量。');
+        const distro=wsl()?wslDistro():null;
+        if(wsl() && !distro)return fail('无法识别 WSL 发行版，请在此窗口打开 WSL 文件夹。');
+        const sourceIndex=wsl() || restricted()?null:index;
+        const local=(wsl() || sourceIndex) && project ? folders() : [];
+        if((wsl() || sourceIndex) && project && !local.length)return fail('无法识别工作区目录，请在统计范围选择全部。');
         if(!child){
-            const proc=child=spawn(file('CodexMeter.exe'),[],{cwd:ctx.extensionPath,windowsHide:true,
-                shell:false,stdio:['pipe','pipe','ignore']});
-            const lost=()=>{if(child===proc)fail('计量程序未能运行。请检查安装包并重试。');};
+            try { child=launchMeter(ctx,distro); }
+            catch { return fail('无法启动计量程序，请检查扩展文件。'); }
+            const proc=child;
+            const lost=()=>{if(child===proc)fail(wsl()?'无法启动 WSL 计量，请检查发行版和 /usr/bin/python3。':'计量程序未能运行。请检查安装包并重试。');};
             proc.on('error',lost);
             proc.on('exit',lost);
             proc.stdin.on('error',lost);
             const lines=createInterface({input:proc.stdout});
             lines.on('line',line=>{
                 if(child!==proc || !busy)return;
-                clearTimeout(deadline);
-                busy=false;
                 try {
                     const result=JSON.parse(line);
-                    if(result.error)return fail('无法读取计量文件。请检查数据目录、读取权限，或稍后重试。');
+                    if(wsl() && result.updating){state=result;draw();return;}
+                    clearTimeout(deadline);
+                    busy=false;
+                    if(result.error)return fail(wsl()?result.error:'无法读取计量文件。请检查数据目录、读取权限，或稍后重试。');
                     reads++;
                     state=result;
                     draw();
+                    if(queued){const next=queued;queued=null;refresh(next);}
                 } catch { fail('计量程序返回的数据格式异常，请重新加载扩展。'); }
             });
         }
         busy=true;
         deadline=setTimeout(()=>fail('读取超时，请重试或切换数据来源。'),90000);
-        child.stdin.write(JSON.stringify({index:sourceIndex,folders:local})+'\n');
+        const request={index:sourceIndex,folders:local};
+        if(wsl())Object.assign(request,{quotaSeconds:quotaSeconds(),forceQuota:mode==='manual',scheduled:mode==='scheduled'});
+        child.stdin.write(JSON.stringify(request)+'\n');
     }
     function configure() {
         clearInterval(timer);
+        clearInterval(quotaTimer);
+        if(wsl() && quotaSeconds())quotaTimer=setInterval(()=>refresh('scheduled'),quotaSeconds()*1000);
         timer=setInterval(refresh, Math.max(10,config().get('refreshSeconds',30))*1000);
         draw();
     }
@@ -118,6 +155,8 @@ function activate(ctx) {
         refresh();
     }
     async function source() {
+        if(wsl())return vscode.window.showInformationMessage(restricted()?'受限窗口已暂停读取 WSL 数据。':
+            '此窗口自动读取 WSL（'+(state.distro || wslDistro() || '未知')+'）中 Codex 当前账户的会话。额度由该发行版的 Codex 查询，切换账户后点击刷新即可。');
         if(restricted())return vscode.window.showInformationMessage('受限窗口只读 Windows 桌面账本。');
         const pick=await vscode.window.showQuickPick([
             {label:'桌面账本',description:'只读 Codex 用量监控的本机账本与额度快照',direct:false},
@@ -140,16 +179,20 @@ function activate(ctx) {
         reset();
     }
     async function scope() {
+        if(wsl() && restricted())return vscode.window.showInformationMessage('受限窗口已暂停读取 WSL 数据。');
         if(restricted())return vscode.window.showInformationMessage('受限窗口仅显示 Windows 本机合计。');
-        if(!index)return vscode.window.showInformationMessage('桌面账本显示本机合计。选择直接读取 Codex 计量后可按工作区筛选。','选择来源')
+        if(!wsl() && !index)return vscode.window.showInformationMessage('桌面账本显示本机合计。选择直接读取 Codex 计量后可按工作区筛选。','选择来源')
             .then(action=>action && source());
-        const opts=[{label:'本机全部',filter:false}];
-        if(folders().length)opts.push({label:'当前工作区',description:'按本机根目录精确匹配，额度保持全局',filter:true});
+        const opts=[{label:wsl()?'WSL 当前账户全部':'本机全部',filter:false}];
+        if(folders().length)opts.push({label:'当前工作区',description:'按工作区根目录精确匹配，额度保持全局',filter:true});
         const pick=await vscode.window.showQuickPick(opts,{title:'统计范围'});
         if(!pick)return;
         project=pick.filter;
         await ctx.workspaceState.update('project',project);
-        reset();
+        if(wsl()){
+            if(busy)queued=queued || 'local';
+            else refresh();
+        } else reset();
     }
     function open() {
         if(panel){panel.reveal();refresh();return;}
@@ -159,7 +202,7 @@ function activate(ctx) {
         const listener=view.onDidReceiveMessage(msg=>{
             if(msg==='ready')draw();
             else if(msg?.rendered===reads && state.available)rendered=reads;
-            else if(msg==='refresh')refresh();
+            else if(msg==='refresh')refresh('manual');
             else if(msg==='source')source();
             else if(msg==='scope')scope();
         });
@@ -167,13 +210,13 @@ function activate(ctx) {
         view.html=fs.readFileSync(file('panel.html'),'utf8').replaceAll('__NONCE__',randomBytes(16).toString('hex'));
         refresh();
     }
-    for(const [key,fn] of Object.entries({open,refresh,source,scope}))
+    for(const [key,fn] of Object.entries({open,refresh:()=>refresh('manual'),source,scope}))
         subscriptions.push(vscode.commands.registerCommand(id+key,fn));
     subscriptions.push(bar,vscode.workspace.onDidChangeConfiguration(e=>{
-        if(e.affectsConfiguration('codexAccountant'))configure();
+        if(e.affectsConfiguration('codexAccountant')){configure();refresh();}
     }),vscode.workspace.onDidChangeWorkspaceFolders(reset),vscode.workspace.onDidGrantWorkspaceTrust(reset),
     vscode.window.onDidChangeWindowState(e=>{if(e.focused)refresh();}),
-    {dispose(){disposed=true;clearInterval(timer);stop();if(panel)panel.dispose();}});
+    {dispose(){disposed=true;clearInterval(timer);clearInterval(quotaTimer);stop();if(panel)panel.dispose();}});
     configure();
     refresh();
     // Integration checks can observe readiness, never paths, costs, or usage data.

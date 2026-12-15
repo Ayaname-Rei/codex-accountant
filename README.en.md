@@ -10,7 +10,7 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 ## VS Code preview
 
-The [Windows x64 extension](vscode/README.md) shows usage and quota in the status bar and a dashboard. [Download 0.1.1](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.1.1) and install it locally. Remote - WSL windows show Windows usage only. Restricted Mode reads only the desktop ledger and its companion data. In trusted windows, you can select a Windows Codex data directory for standalone metering and workspace filtering. Run `./vscode/Package.ps1` in PowerShell 7 to build the VSIX.
+[Download 0.2.0](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.2.0) and install the [Windows x64 extension](vscode/README.md) locally. View usage and estimated API equivalents for the five-hour and weekly quotas. Local windows use the desktop ledger or a selected local Codex directory. Trusted Remote - WSL windows use Python 3 to meter the current account inside the distribution. Codex checks quota online every two minutes by default. Set `codexAccountant.quotaRefreshSeconds` to `0` for manual checks only. Restricted WSL windows pause metering. Build with PowerShell 7, Node.js 20+ and Python 3.9+ using `./vscode/Package.ps1`.
 
 ## Response performance in 0.8.0
 
