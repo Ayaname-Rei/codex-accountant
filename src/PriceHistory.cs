@@ -50,21 +50,22 @@ namespace CodexUsageMonitor
             return "内置常规长度   "+string.Join("     ",result);
         }
         internal string Label {get{return (Current?"当前价试算":"按生效时间")+" · "+AsOf;}}
-        internal Prices(string source,string home):this(source)
+        internal Prices(string source,string home,bool readOnly=false):this(source)
         {
             // Pin each installed catalog at first observation. Earlier records only have a reference price.
             var folder=Path.Combine(home,"PriceHistory");
             try
             {
-                Directory.CreateDirectory(folder);
-                var files=Directory.GetFiles(folder,"*.json").OrderBy(x=>x,StringComparer.Ordinal).ToList();
+                if(!readOnly)Directory.CreateDirectory(folder);
+                var files=(Directory.Exists(folder)?Directory.GetFiles(folder,"*.json"):new string[0])
+                    .OrderBy(x=>x,StringComparer.Ordinal).ToList();
                 foreach(var path in files)
                 {
                     long stamp;
                     if(!long.TryParse(Path.GetFileNameWithoutExtension(path),NumberStyles.None,CultureInfo.InvariantCulture,out stamp))continue;
                     editions.Add(Tuple.Create(stamp,new Prices(path)));
                 }
-                if(editions.Count==0 || !File.ReadAllBytes(files.Last()).SequenceEqual(File.ReadAllBytes(source)))
+                if(!readOnly && (editions.Count==0 || !File.ReadAllBytes(files.Last()).SequenceEqual(File.ReadAllBytes(source))))
                 {
                     var now=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     var destination=Path.Combine(folder,now.ToString("D13",CultureInfo.InvariantCulture)+".json");

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-__NONCE__'; script-src 'nonce-__NONCE__'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style nonce="__NONCE__">
+:root{--line:var(--vscode-panel-border);--dim:var(--vscode-descriptionForeground);--accent:var(--vscode-textLink-foreground);--mint:var(--vscode-charts-green);--wash:color-mix(in srgb,var(--vscode-foreground) 4%,transparent)}
+*{box-sizing:border-box}
+body{font:var(--vscode-font-size)/1.55 var(--vscode-font-family);color:var(--vscode-foreground);padding:0 22px 32px;max-width:1060px;margin:auto;font-variant-numeric:tabular-nums}
+header,nav,.row,.tabs{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+header{padding:23px 0 15px;border-bottom:1px solid var(--line);margin-bottom:18px}
+h1,h2,p{margin:0}h1{font-size:18px;font-weight:600}h2{font-size:14px;font-weight:600}
+button{font:inherit;background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground);border:1px solid var(--vscode-contrastBorder,transparent);padding:4px 11px;border-radius:5px;cursor:pointer}
+button:hover{background:var(--vscode-button-secondaryHoverBackground)}
+button:focus-visible{outline:1px solid var(--vscode-focusBorder);outline-offset:2px}
+[aria-pressed=true],#refresh{background:var(--vscode-button-background);color:var(--vscode-button-foreground)}
+[aria-pressed=true]:hover,#refresh:hover{background:var(--vscode-button-hoverBackground)}
+#meta,.muted,small,footer{color:var(--dim);font-size:12px}#meta{margin-top:4px}
+section{margin-top:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(325px,100%),1fr));gap:13px}
+.card{border:1px solid var(--line);border-radius:9px;padding:16px 18px;background:var(--wash);min-width:0}
+.big{font-size:clamp(22px,3.5vw,32px);letter-spacing:-.5px;font-weight:600;line-height:1.45}
+strong{font-weight:600}.accent{color:var(--accent)}.warn{color:var(--vscode-editorWarning-foreground)}
+#summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:12px;margin:16px 0}
+#bars{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin:14px 0 0;text-align:center}
+#bars div{display:flex;flex-direction:column;justify-content:flex-end;gap:5px;font-size:11px}
+svg{display:block;width:100%;height:62px;fill:var(--accent)}#bars div:last-child svg{fill:var(--mint)}
+.quota{font-size:20px;font-weight:600}progress{appearance:none;height:6px;border:none;width:100%;display:block;margin:12px 0}
+progress::-webkit-progress-bar{background:color-mix(in srgb,var(--vscode-foreground) 15%,transparent);border-radius:8px}
+progress::-webkit-progress-value{background:var(--mint);border-radius:8px}
+.low::-webkit-progress-value{background:var(--vscode-charts-orange)}
+.detail{margin-top:8px}.table{overflow:auto;margin-top:8px}
+table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap}td,th{padding:8px 10px;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left;padding-left:0}th{font-weight:400;font-size:12px;color:var(--dim)}
+footer{margin-top:20px;line-height:1.8}#message{margin-top:13px}
+@media(max-width:480px){body{padding:0 12px 20px}.card{padding:11px}#bars{gap:2px}#bars div{font-size:10px}nav{gap:4px}button{padding:4px 7px}}
+</style></head>
+<body>
+<header><div><h1>Codex 用量监控</h1><p id="meta">正在读取本机计量…</p></div>
+<nav><button id="source">数据来源</button><button id="scope">统计范围</button><button id="refresh">刷新</button></nav></header>
+<p id="message" role="status"></p>
+<main hidden>
+<div class="row"><h2 id="range">用量概览</h2><nav class="tabs" aria-label="统计周期"><button>今天</button><button>近 7 天</button><button>近 30 天</button></nav></div>
+<div id="summary"></div>
+<div class="grid" id="limits"></div>
+<section class="card"><div class="row"><h2>近 7 天 Token</h2><span class="muted" id="total"></span></div><div id="bars"></div></section>
+<section><h2>模型用量</h2><div id="models" class="table"></div></section>
+<section><h2>最近请求</h2><div id="calls" class="table"></div></section>
+<footer>统计日按 UTC+08 划分。额度按本机全部已计价费用和同期消耗比例粗估，假设本机使用同一账户，两个窗口不可相加。缺价和缺失记录可能使金额偏低。<br>均速含等待时间，首字为桌面端已记录的观测值。缺少计时或价格时显示“—”。</footer>
+</main>
+<script nonce="__NONCE__">
+const vscode=acquireVsCodeApi();
+const $=id=>document.getElementById(id);
+const tabs=[...document.querySelectorAll('.tabs button')];
+let range=vscode.getState()?.range||0, data;
+const num=n=>n==null?'—':n.toLocaleString('en-US');
+const compact=n=>Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(n);
+const usd=n=>n==null?'—':'$'+(n>0 && n<.0001?'<0.0001':n.toFixed(n<1?4:2));
+const date=ms=>ms?new Date(ms+28800000).toISOString().slice(5,16).replace('T',' '):'—';
+function el(tag,txt,cls){
+ const node=document.createElement(tag);
+ if(txt!=null)node.textContent=txt;
+ if(cls)node.className=cls;
+ return node;
+}
+function row(a,b){const r=el('div',null,'row');r.append(a,b);return r}
+function table(id,head,rows){
+ if(!rows.length){$(id).replaceChildren(el('p','本周期没有请求','muted'));return}
+ const t=el('table');
+ for(const [i,cols] of [head,...rows].entries()){
+  const tr=el('tr');for(const v of cols)tr.append(el(i?'td':'th',v));t.append(tr);
+ }
+ $(id).replaceChildren(t);
+}
+function quota(w){
+ const box=el('div',null,'card');
+ const name=w.minutes===300?'5 小时':'每周';
+ const pct=Number(w.remaining.toFixed(1));
+ box.append(row(el('h2',name+'额度'),el('strong',w.fresh?'剩余 '+pct+'%':'快照过期','quota')));
+ if(w.fresh){
+  const p=el('progress');p.max=100;p.value=pct;p.setAttribute('aria-label',name+'剩余额度');
+  if(pct<=15)p.className='low';box.append(p);
+  box.append(row(el('strong','API 剩余约 '+usd(w.left),'accent'),el('span','上限约 '+usd(w.capacity),'muted')));
+  box.append(el('p',date(w.reset)+' 重置 · '+(w.capacity==null?(pct===100?'等待首次消耗':'缺少同期费用'):'已计价 '+w.priced+'/'+(w.priced+w.missing)+' 次'),'detail muted'));
+ }
+ box.append(el('p','快照 '+date(w.at)+(w.fresh?' · 本机粗估':' · 等待新额度记录'),'detail muted'));
+ return box;
+}
+function render(){
+ const d=data;
+ const empty=d.loading||d.error||!d.available;
+ document.querySelector('main').hidden=!!empty;
+ $('source').hidden=$('scope').hidden=!!d.restricted;
+ const origin=(d.wsl?'WSL 窗口 · Windows 数据 · ':'')+(d.restricted?'受限模式 · ':'');
+ $('meta').textContent=origin+(empty?'本地只读':(d.source==='direct'?'Codex 直接计量':'桌面账本')+' · 最近请求 '+date(d.last)+' · 读取 '+date(d.at).slice(-5));
+ const message=d.loading?'正在读取本机计量…':d.error||(!d.available?(d.restricted?'未找到 Windows 桌面账本。':'未找到桌面账本。点击“数据来源”选择本机 Codex 数据目录。'):
+ [d.warning,d.gaps?'有 '+d.gaps+' 项历史缺失、压缩或无法解析，统计可能偏低。':''].filter(Boolean).join(' '));
+ $('message').textContent=message;
+ $('message').className=message?'warn':'';
+ if(empty)return;
+ $('range').textContent=d.workspace?'当前工作区':d.wsl?'Windows 本机全部':'本机全部';
+ const v=d.periods[range];
+ tabs.forEach((t,i)=>t.setAttribute('aria-pressed',String(i===range)));
+ const cards=[['Token 总量',compact(v.tokens),num(v.tokens)+' Token'],['API 估值',usd(v.usd),'已计价 '+v.priced+'/'+v.count+' 次'],
+ ['请求次数',num(v.count),'输出 '+compact(v.output)],['缓存读取占比',v.input?(v.cached/v.input*100).toFixed(1)+'%':'—','输入 '+compact(v.input)]];
+ $('summary').replaceChildren(...cards.map(([label,n,sub])=>{
+  const card=el('div');card.append(el('span',label,'muted'),el('div',n,'big'),el('small',sub));return card;
+ }));
+ $('limits').replaceChildren(...d.windows.map(quota));
+ if(!d.windows.length)$('limits').append(el('p',d.source==='direct'?'暂无额度事件，等待 Codex 返回 5h 或周用量。':'暂无额度快照，请在桌面版刷新额度。','muted'));
+ const max=Math.max(1,...d.days.map(a=>a.tokens));
+ $('total').textContent='合计 '+num(d.days.reduce((sum,x)=>sum+x.tokens,0));
+ $('bars').replaceChildren(...d.days.map(a=>{
+  const bar=el('div');bar.title=a.day+' · '+num(a.tokens)+' Token';
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('viewBox','0 0 100 64');svg.setAttribute('preserveAspectRatio','none');
+  const rect=document.createElementNS(svg.namespaceURI,'rect');
+  const h=a.tokens?Math.max(2,a.tokens/max*64):0;
+  for(const [k,val] of Object.entries({x:12,y:64-h,width:76,height:h,rx:3}))rect.setAttribute(k,val);
+  svg.append(rect);bar.append(el('span',compact(a.tokens)),svg,el('span',a.day,'muted'));return bar;
+ }));
+ table('models',['模型','请求','Token','API 估值'],v.models.map(m=>[m.name,m.count,num(m.tokens),usd(m.usd)]));
+ table('calls',['时间','模型','状态','Token','费用','均速 tok/s','首字'],v.calls.map(c=>[date(c.at),c.model,c.status,num(c.tokens),usd(c.usd),c.speed==null?'—':c.speed.toFixed(1),c.first==null?'—':'≈'+Math.round(c.first)+' ms']));
+}
+for(const k of ['source','scope','refresh'])$(k).onclick=()=>{if(k==='refresh')$('message').textContent='刷新中…';vscode.postMessage(k)};
+tabs.forEach((t,i)=>t.onclick=()=>{range=i;vscode.setState({range});render()});
+window.addEventListener('message',event=>{
+ data=event.data;render();
+ if(data.available)vscode.postMessage({rendered:data.revision});
+});
+vscode.postMessage('ready');
+</script></body></html>

@@ -1,4 +1,4 @@
-param([string]$Out = 'build-0.8.0',[switch]$Test,[switch]$DesktopTest)
+param([string]$Out = 'build-0.8.0',[switch]$Test,[switch]$DesktopTest,[switch]$Editor)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -9,6 +9,18 @@ try {
     foreach ($lib in 'WindowsBase','PresentationCore','PresentationFramework','UIAutomationClient','UIAutomationTypes') { $wpf += "/r:$fx\WPF\$lib.dll" }
     $source = @(Get-ChildItem -File src/*.cs | Where-Object { $_.Name -ne 'UsageHook.cs' } | ForEach-Object FullName)
     $null = New-Item -ItemType Directory -Path $Out -Force
+    if ($Editor) {
+        & $compiler @options @wpf /main:CodexUsageMonitor.EditorBridge "/out:$Out\CodexMeter.exe" @source vscode\Bridge.cs
+        if ($LASTEXITCODE) { throw 'Editor meter compilation failed' }
+        Copy-Item packaging/prices.json -Destination $Out
+        if ($Test) {
+            & $compiler @options @wpf /main:CodexUsageMonitor.EditorTests "/out:$Out\EditorTests.exe" @source vscode\Bridge.cs probe\EditorTests.cs
+            if ($LASTEXITCODE) { throw 'Editor test compilation failed' }
+            & "$Out\EditorTests.exe"
+            if ($LASTEXITCODE) { throw 'Editor tests failed' }
+        }
+        return
+    }
     & $compiler @options @wpf /target:winexe "/out:$Out\CodexUsageMonitor.exe" @source
     if ($LASTEXITCODE) { throw 'Monitor compilation failed' }
     & $compiler @options "/out:$Out\UsageHook.exe" src\UsageHook.cs

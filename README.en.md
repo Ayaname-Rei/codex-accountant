@@ -8,6 +8,10 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 [v0.8.0.2](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/v0.8.0.2) is the second revision of 0.8.0. The ZIP retains the 0.8.0 filename and contains monitor executable version 0.8.0.2.
 
+## VS Code preview
+
+The [Windows x64 extension](vscode/README.md) shows usage and quota in the status bar and a dashboard. [Download 0.1.1](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.1.1) and install it locally. Remote - WSL windows show Windows usage only. Restricted Mode reads only the desktop ledger and its companion data. In trusted windows, you can select a Windows Codex data directory for standalone metering and workspace filtering. Run `./vscode/Package.ps1` in PowerShell 7 to build the VSIX.
+
 ## Response performance in 0.8.0
 
 The capsule stays 30 DIP high. Four existing positions remain configurable. A single fifth field shows output tokens per elapsed request second after completion and, when available, approximate time to the first visible assistant text. The latter includes rendering and sampling delay. Foreground observation uses Windows UI Automation to check whether an assistant text fragment grows. Only a request digest and latency are stored. Visibility and observation can be switched off separately in 控制中心. Unsupported or ambiguous requests show a dash. No instantaneous token rate is inferred from characters.

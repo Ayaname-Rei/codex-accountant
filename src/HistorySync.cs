@@ -41,7 +41,7 @@ namespace CodexUsageMonitor
 
         // One conversation can span several date directories. Only consider files
         // with an indexed thread ID and the expected exact rollout filename.
-        private static Dictionary<string,List<string>> Discover(string root,List<HistoryThread> catalog)
+        internal static Dictionary<string,List<string>> Discover(string root,List<HistoryThread> catalog)
         {
             var known=catalog.ToDictionary(t=>t.Id);
             var found=new Dictionary<string,List<string>>();

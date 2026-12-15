@@ -1,0 +1,89 @@
+{
+  "name": "codex-accountant",
+  "displayName": "Codex 用量监控 · Codex Accountant",
+  "version": "0.1.1",
+  "description": "在状态栏查看 Codex Token、API 估值与剩余额度，按工作区分析本机用量。",
+  "publisher": "ayaname-rei",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ayaname-Rei/codex-accountant.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "extensionKind": [
+    "ui"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "受限窗口仅读取 Windows 桌面账本，不访问工作区或自选的 Codex 目录。"
+    },
+    "virtualWorkspaces": {
+      "supported": true
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "codexAccountant.open",
+        "title": "打开用量面板",
+        "category": "Codex 用量监控"
+      },
+      {
+        "command": "codexAccountant.refresh",
+        "title": "刷新本地数据",
+        "category": "Codex 用量监控"
+      },
+      {
+        "command": "codexAccountant.source",
+        "title": "选择数据来源",
+        "category": "Codex 用量监控"
+      },
+      {
+        "command": "codexAccountant.scope",
+        "title": "切换统计范围",
+        "category": "Codex 用量监控"
+      }
+    ],
+    "configuration": {
+      "title": "Codex 用量监控",
+      "properties": {
+        "codexAccountant.refreshSeconds": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 10,
+          "maximum": 600,
+          "scope": "application",
+          "description": "刷新本地计量记录的间隔（秒）。"
+        },
+        "codexAccountant.statusBar": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "cost",
+            "quota",
+            "hidden"
+          ],
+          "enumDescriptions": [
+            "今日 Token、API 估值和额度",
+            "仅今日 API 估值",
+            "仅 5h 和每周剩余比例",
+            "隐藏状态栏"
+          ],
+          "default": "summary",
+          "scope": "application",
+          "description": "选择状态栏内容。"
+        }
+      }
+    }
+  }
+}

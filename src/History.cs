@@ -63,7 +63,7 @@ namespace CodexUsageMonitor
         {
             long v; return long.TryParse(Field(values,i),out v) ? v : 0;
         }
-        internal static List<HistoryThread> Catalog(string root)
+        internal static List<HistoryThread> Catalog(string root,bool includeTitles=true)
         {
             var items=new List<HistoryThread>();
             var projects=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
@@ -93,6 +93,7 @@ namespace CodexUsageMonitor
             }
             foreach(var group in items.GroupBy(t=>t.Project,StringComparer.OrdinalIgnoreCase).Where(g=>g.Select(t=>t.ProjectKey).Distinct().Count()>1))
                 foreach(var t in group)t.Project+=" · "+(t.ProjectKey==null?"未知":t.ProjectKey.Substring(6,8));
+            if(!includeTitles)return items;
             var byId=items.ToDictionary(t=>t.Id);
             string names=Path.Combine(root,"session_index.jsonl");
             if(File.Exists(names))
@@ -117,13 +118,19 @@ namespace CodexUsageMonitor
         {
             Execute("CREATE TABLE IF NOT EXISTS meter_cache(thread TEXT PRIMARY KEY, stamp TEXT, offset INTEGER, payload TEXT);");
         }
-        internal Dictionary<string,MeterFile> RestoreMeters()
+        internal Dictionary<string,MeterFile> RestoreMeters(bool initialize=true,Dictionary<string,MeterFile> previous=null)
         {
-            InitHistory();
+            if(initialize)InitHistory();
             var map=new Dictionary<string,MeterFile>();
             Execute("SELECT thread,stamp,offset,payload FROM meter_cache;",delegate(IntPtr state,int count,IntPtr values,IntPtr names){
                 try
                 {
+                    MeterFile existing;
+                    if(previous!=null && previous.TryGetValue(Field(values,0),out existing) && existing.Stamp==Field(values,1))
+                    {
+                        map[Field(values,0)]=existing;
+                        return 0;
+                    }
                     var parsed=Json.DeserializeObject(Field(values,3)) as Record;
                     var file=new MeterFile { Stamp=Field(values,1),Offset=IntField(values,2),Model=Text(parsed,"model"),Effort=Text(parsed,"effort"),
                         Turn=Text(parsed,"turn"),Tier=Text(parsed,"tier"),Previous=Text(parsed,"prev"),Explicit=Number(parsed,"explicit")==1,Invalid=Number(parsed,"invalid")==1 };
@@ -151,6 +158,7 @@ namespace CodexUsageMonitor
         internal long Offset;
         internal string Stamp, Model, Effort, Turn, Tier, Previous;
         internal bool Explicit, Invalid;
+        internal Action<DateTimeOffset,Record> OnLimits {get;set;}
         internal List<Record> Data=new List<Record>();
         private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record|compacted)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
         private static readonly Regex MeterEvent=new Regex(@"^\s*""type""\s*:\s*""(token_count|thread_settings_applied)""",RegexOptions.Compiled);
@@ -199,6 +207,11 @@ namespace CodexUsageMonitor
                 var settings=Ledger.Get(record,"settings") as Record;
                 Tier=Code(record,"service_tier")??Code(settings,"service_tier");
                 return;
+            }
+            if(OnLimits!=null && Ledger.Text(record,"type")=="token_count")
+            {
+                var limits=Ledger.Get(record,"rate_limits") as Record;
+                if(limits!=null)OnLimits(when,limits);
             }
             bool exact=kind=="token_usage_record";
             var info=Ledger.Get(record,"info") as Record;

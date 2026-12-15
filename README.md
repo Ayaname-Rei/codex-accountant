@@ -14,6 +14,12 @@
 
 截图使用程序自带的合成数据。项目由社区独立维护，界面为简体中文。**API 估值按随包价格表计算，实际订阅扣费请以账户账单为准。**
 
+## VS Code 预览版
+
+[下载 VS Code 扩展 0.1.1](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.1.1) · [使用与构建说明](vscode/README.md)
+
+支持 Windows x64 和 Remote - WSL 窗口。点击状态栏查看 Token、费用、5h 与每周剩余额度，或按工作区查看近 7 天、30 天的模型用量。默认只读桌面账本。WSL 窗口显示 Windows 侧记录，不包含仅存于 Linux 的计量数据。受信任窗口也可手动选择 Windows Codex 数据目录独立统计。
+
 ## 快速开始
 
 准备 Windows x64、Windows 应用包版 Codex 桌面客户端、.NET Framework 4.8 和 PowerShell 7。若要导入压缩历史，请先安装可信来源的 Zstandard，确保 PowerShell 能找到 `zstd.exe`。
