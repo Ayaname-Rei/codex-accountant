@@ -154,7 +154,8 @@ function activate(ctx) {
                     if(result.error)return fail(wsl()?result.error:'无法读取计量文件。请检查数据目录、读取权限，或稍后重试。');
                     reads++;
                     state=result;
-                    if(accountMode())Object.assign(state,{account:account.display,quotaFailed:account.failed,quotaSeconds:quotaSeconds()});
+                    if(accountMode())Object.assign(state,{account:(account.custom?'自定义 Codex · ':'')+account.display,
+                        quotaFailed:account.failed,quotaSeconds:quotaSeconds()});
                     draw();
                     if(queued){const next=queued;queued=null;refresh(next);}
                 } catch { fail('计量程序返回的数据格式异常，请重新加载扩展。'); }

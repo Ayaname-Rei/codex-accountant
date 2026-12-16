@@ -5,7 +5,7 @@ const {createInterface} = require('node:readline');
 
 class AccountError extends Error {}
 
-// Use the installed OpenAI extension's executable, never PATH or a workspace setting.
+// Follow the OpenAI extension's application setting. Never run a command from a workspace.
 function executable(vscode) {
     const ext=vscode.extensions.getExtension('openai.chatgpt');
     if(!ext || ext.extensionUri.scheme!=='file')
@@ -15,9 +15,16 @@ function executable(vscode) {
     const settings=vscode.workspace.getConfiguration('chatgpt');
     if(settings.get('runCodexInWindowsSubsystemForLinux'))
         throw new AccountError('Codex 配置为在 WSL 中运行，请通过 Remote - WSL 打开文件夹。');
-    if(settings.get('cliExecutable'))
-        throw new AccountError('无法核实自定义 Codex 程序的账户。请使用官方扩展内置的 Codex。');
-    return path.join(ext.extensionPath,'bin','windows-x86_64','codex.exe');
+    const configured=settings.get('cliExecutable');
+    if(configured==null || configured==='')
+        return {bin:path.join(ext.extensionPath,'bin','windows-x86_64','codex.exe'),custom:false};
+    const source=settings.inspect('cliExecutable');
+    if(!vscode.workspace.isTrusted || source?.globalValue!==configured ||
+        source.workspaceValue!==undefined || source.workspaceFolderValue!==undefined)
+        throw new AccountError('仅支持受信任窗口中由用户设置的 chatgpt.cliExecutable，请检查 VS Code 用户设置。');
+    if(typeof configured!=='string' || !/^[a-z]:[\\/][^<>:"|?*\x00-\x1f]+\.exe$/i.test(configured))
+        throw new AccountError('请将 chatgpt.cliExecutable 设为本地 Codex .exe 文件的完整路径，不含引号或启动参数。');
+    return {bin:path.win32.normalize(configured),custom:true};
 }
 
 function identity(reply) {
@@ -51,13 +58,18 @@ function snapshot(reply,owner) {
 // A new local server for each read picks up account changes made in the IDE.
 // Keep raw replies, the account key and the data root out of the webview and storage.
 async function read(vscode,version,signal,mode,interval,previous,onIdentity,start=spawn) {
-    const bin=executable(vscode);
-    const proc=start(bin,['app-server','--stdio'],{cwd:path.dirname(bin),shell:false,windowsHide:true,
-        stdio:['pipe','pipe','ignore'],signal});
+    const {bin,custom}=executable(vscode);
+    const launchError=()=>new AccountError(custom?'无法启动自定义 Codex，请检查 chatgpt.cliExecutable 的文件路径和执行权限。':
+        '无法启动内置 Codex，请检查 OpenAI 扩展是否安装完整。');
+    let proc;
+    try {
+        proc=start(bin,['app-server','--stdio'],{cwd:path.win32.dirname(bin),shell:false,windowsHide:true,
+            stdio:['pipe','pipe','ignore'],signal});
+    } catch {throw launchError();}
     const lines=createInterface({input:proc.stdout});
     let sequence=0,pending,closed=false;
     function lost(){closed=true;pending?.reject(new Error('rpc'));}
-    proc.on('error',lost);
+    proc.on('error',()=>{closed=true;pending?.reject(launchError());});
     proc.stdin.on('error',lost);
     lines.on('close',lost);
     lines.on('line',line=>{
@@ -85,7 +97,7 @@ async function read(vscode,version,signal,mode,interval,previous,onIdentity,star
         const getOwner=async()=>identity(await rpc('account/read',{refreshToken:false}));
         const owner=await getOwner();
         const same=other=>other && owner.accountId===other.accountId && owner.userId===other.userId;
-        const changed=!same(previous) || previous.index!==index;
+        const changed=!same(previous) || previous.index!==index || previous.bin!==bin;
         if(changed)onIdentity();
         let quota=changed?null:previous.quota, failed=changed?false:previous.failed;
         if(mode==='manual' || (interval && (changed || mode==='scheduled'))){
@@ -96,7 +108,10 @@ async function read(vscode,version,signal,mode,interval,previous,onIdentity,star
             failed=!fresh;
             if(fresh)quota=fresh;
         }
-        return {...owner,index,quota,failed};
+        return {...owner,index,bin,custom,quota,failed};
+    } catch(e) {
+        if(!custom || e instanceof AccountError || signal.aborted)throw e;
+        throw new AccountError('自定义 Codex 未能返回账户信息，请确认该版本支持 app-server --stdio 和 account/read。');
     } finally {
         lines.close();
         proc.stdin.end();

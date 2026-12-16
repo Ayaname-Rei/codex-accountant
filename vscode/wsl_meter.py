@@ -203,7 +203,7 @@ def fetch_limits(home, owner):
         signal.alarm(20)
         try:
             rpc('initialize', dict(clientInfo=dict(name='codex_accountant', title='Codex Accountant',
-                                                   version='0.3.0'), capabilities={}), 1)
+                                                   version='0.3.1'), capabilities={}), 1)
             rpc('initialized', {})
             raw = rpc('account/rateLimits/read', {}, 2)
         finally:

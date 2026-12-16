@@ -11,10 +11,17 @@ const owner={account:{type:'chatgpt',planType:'plus',email:'private@example.org'
 const primary={windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+600,usedPercent:20};
 const quota={accountId:'private-account',rateLimits:{limitId:'codex',primary}};
 
-async function query(answers,previous,mode='local',interval=120){
+const customPath='D:/Codex Client/bin/codex.exe';
+function customHost(value=customPath,source={globalValue:value},isTrusted=true){
+    return {...host,workspace:{isTrusted,getConfiguration:()=>({
+        get:key=>key==='cliExecutable'?value:undefined,inspect:()=>source
+    })}};
+}
+async function query(answers,previous,mode='local',interval=120,custom=false){
     let changed=false;
     function start(file,args,opts){
-        assert.equal(file,path.join('C:\\Extension','bin','windows-x86_64','codex.exe'));
+        assert.equal(file,custom?'D:\\Codex Client\\bin\\codex.exe':path.join('C:\\Extension','bin','windows-x86_64','codex.exe'));
+        assert.equal(opts.cwd,path.win32.dirname(file));
         assert.deepEqual(args,['app-server','--stdio']);
         assert.equal(opts.shell,false);
         const proc=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),exitCode:0});
@@ -35,7 +42,8 @@ async function query(answers,previous,mode='local',interval=120){
         });
         return proc;
     }
-    const result=await read(host,'0.3.0',new AbortController().signal,mode,interval,previous,()=>{changed=true;},start);
+    const result=await read(custom?customHost():host,require('./package.json').version,
+        new AbortController().signal,mode,interval,previous,()=>{changed=true;},start);
     assert.equal(answers.length,0);
     return {...result,changed};
 }
@@ -59,6 +67,25 @@ async function main(){
     await assert.rejects(query([who({account:{type:'apiKey'}})]),/ChatGPT/);
     await assert.rejects(query([who({...owner,userId:null})]),/核实/);
     await assert.rejects(read({extensions:{getExtension(){}}}),/安装/);
+    const selected=await query([who(owner)],first,'local',0,true);
+    assert.ok(selected.custom && selected.changed && !selected.quota);
+    const current=await query([who(owner),limits(quota),who(owner)],selected,'manual',0,true);
+    assert.ok(!current.changed && current.quota.primary.usedPercent===20);
+    await assert.rejects(query([who(owner),limits(quota),who(next)],current,'manual',0,true),/切换/);
+    const attempt=(v,start)=>read(v,'test',new AbortController().signal,'local',0,null,()=>{},start);
+    let launches=0;
+    const denied=()=>{launches++;throw new Error('unexpected launch');};
+    for(const cli of ['codex.exe','./codex.exe','\\\\server\\codex.exe','D:/codex.cmd',
+        'D:/codex.exe --other','D:/codex.exe:other.exe','"D:/codex.exe"'])
+        await assert.rejects(attempt(customHost(cli),denied),/完整路径/);
+    for(const v of [customHost(customPath,{workspaceValue:customPath}),
+        customHost(customPath,{globalValue:customPath,workspaceFolderValue:customPath}),
+        customHost(customPath,undefined,false)])
+        await assert.rejects(attempt(v,denied),/用户设置/);
+    assert.equal(launches,0);
+    await assert.rejects(attempt(customHost(),denied),/无法启动自定义 Codex/);
+    assert.equal(launches,1);
+    console.log('PASS custom Codex path, trusted user setting, errors, identity checks and cache separation');
     console.log('PASS Windows account RPC, quota ownership, logout, account switches, redaction and manual polling');
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});
