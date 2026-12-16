@@ -63,7 +63,7 @@ const context={require:k=>k==='vscode'?mock:k==='node:child_process'?{spawn:()=>
     process:{platform:'win32'},module:{exports:{}},setInterval,clearInterval,setTimeout,clearTimeout};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,'extension.js'),'utf8'),context);
 try {
-    const storage={get:()=>undefined};
+    const storage={get:key=>key==='windowsSource'?'desktop':undefined};
     context.module.exports.activate({extensionPath:__dirname,subscriptions,globalState:storage,workspaceState:storage});
     assert.equal(commands.size,4);
     assert.deepEqual(JSON.parse(proc.stdin.read().toString()),{index:null,folders:[]});
@@ -81,6 +81,14 @@ assert.ok(proc.killed);
 console.log('PASS VS Code status bar, local transport, panel data, settings and cleanup');
 
 mode='quota';
+const editor={...data,source:'vscode',account:'te***@example.org · 账户尾号 123456 · PLUS',quotaSeconds:120};
+listener({data:editor});
+assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
+assert.ok(controls.range.textContent.includes('VS Code'));
+assert.ok(controls.poll.textContent.includes('2 分钟'));
+listener({data});
+assert.ok(!controls.meta.textContent.includes('example.org'));
+assert.ok(!controls.notes.textContent?.includes('VS Code'));
 mock.env.remoteName='wsl';
 const linux={...data,source:'direct',wsl:true,distro:'Demo',account:'test',quotaSeconds:120};
 listener({data:linux});

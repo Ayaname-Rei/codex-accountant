@@ -9,6 +9,8 @@ try {
     if ($LASTEXITCODE) {throw 'Invalid extension script'}
     & node vscode/test.js
     if ($LASTEXITCODE) {throw 'Extension tests failed'}
+    & node vscode/test_windows.js
+    if ($LASTEXITCODE) {throw 'Windows account tests failed'}
     & python -I -B -S vscode/test_wsl.py
     if ($LASTEXITCODE) {throw 'WSL metering tests failed'}
     $null=New-Item -ItemType Directory -Force -Path dist
@@ -16,6 +18,7 @@ try {
     $payload=[ordered]@{
         'package.json'='vscode/package.json'
         'extension.js'='vscode/extension.js'
+        'windows.js'='vscode/windows.js'
         'wsl_meter.py'='vscode/wsl_meter.py'
         'panel.html'='vscode/panel.html'
         'README.md'='vscode/README.md'

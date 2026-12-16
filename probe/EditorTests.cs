@@ -24,6 +24,39 @@ namespace CodexUsageMonitor
             return (Record)Ledger.Json.DeserializeObject(json);
         }
         static Record Part(Record record,string key,int offset=0){return (Record)((object[])record[key])[offset];}
+        static void Accounts(string root,string data,string file,string id,string project,string call,string limits,DateTimeOffset now)
+        {
+            const string account="PRIVATE-account",user="PRIVATE-user";
+            var meta=Ledger.Json.Serialize(new {type="session_meta",payload=new {id,originator="VS Code",
+                source="vscode",creator_account_id=account,creator_user_id=user}});
+            File.WriteAllLines(file,new[]{meta,call,limits});
+            var reader=new EditorBridge(data,root,account,user);
+            var report=Snapshot(reader,now,project);
+            Assert((string)report["source"]=="vscode" && (int)Part(report,"periods",2)["tokens"]==13000,"editor account");
+            Assert((int)Part(report,"windows")["remaining"]==75,"editor quota");
+            var online=new Record{{"at",now.AddSeconds(3).ToUnixTimeMilliseconds()},
+                {"primary",new Record{{"windowDurationMins",300},{"usedPercent",50},{"resetsAt",now.AddHours(4).ToUnixTimeSeconds()}}},
+                {"secondary",new Record{{"windowDurationMins",10080},{"usedPercent",0},{"resetsAt",0}}}};
+            var refreshed=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(reader.Read(new[]{@"D:\other"},now.AddSeconds(3),online)));
+            Assert((int)Part(refreshed,"periods",2)["count"]==0 && (bool)Part(refreshed,"windows")["online"]
+                && Convert.ToDecimal(Part(refreshed,"windows")["left"])==.0268m && (bool)Part(refreshed,"windows",1)["fresh"],"online / project");
+            foreach(var other in new[]{new EditorBridge(data,root,account,"other"),new EditorBridge(data,root,"other",user)})
+            {
+                var empty=Snapshot(other,now);
+                Assert((int)Part(empty,"periods",2)["count"]==0 && ((object[])empty["windows"]).Length==0,"identity isolation");
+            }
+            foreach(var rejected in new[]{meta.Replace("VS Code","Codex Desktop"),meta.Replace("VS Code","codex_cli_rs"),
+                meta.Replace("creator_user_id","unverified"),call,"{invalid"})
+            {
+                File.WriteAllLines(file,new[]{rejected,call,limits});
+                var empty=Snapshot(new EditorBridge(data,root,account,user),now);
+                Assert((int)Part(empty,"periods",2)["count"]==0 && ((object[])empty["windows"]).Length==0,"source isolation");
+            }
+            var noIndex=new EditorBridge(data,Path.Combine(root,"missing"),account,user);
+            var first=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(noIndex.Read(new string[0],now.AddSeconds(3),online)));
+            Assert((bool)first["available"] && (bool)Part(first,"windows")["online"] && (int)Part(first,"periods")["count"]==0,"first run");
+            Console.WriteLine("PASS Windows VS Code owner, user, origin, quota, workspace and missing index");
+        }
         static void Main()
         {
             var tmp=Path.GetFullPath(Path.Combine("qa-vscode","fixtures",Guid.NewGuid().ToString("N")));
@@ -74,6 +107,7 @@ namespace CodexUsageMonitor
                 Assert((int)Part(d,"periods",2)["tokens"]==13000 && !(bool)d["workspace"],"cache + hooks dedup");
             }
             Console.WriteLine("PASS VS Code bridge: incremental, privacy, read-only, workspace, quota, expiration and cache dedup");
+            Accounts(root,data,file,id,project,call,limits,now);
         }
     }
 }

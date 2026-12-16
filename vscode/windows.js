@@ -1,0 +1,109 @@
+'use strict';
+const path = require('node:path');
+const {spawn} = require('node:child_process');
+const {createInterface} = require('node:readline');
+
+class AccountError extends Error {}
+
+// Use the installed OpenAI extension's executable, never PATH or a workspace setting.
+function executable(vscode) {
+    const ext=vscode.extensions.getExtension('openai.chatgpt');
+    if(!ext || ext.extensionUri.scheme!=='file')
+        throw new AccountError('请在 Windows 端安装并启用 OpenAI 的 Codex 扩展。');
+    if(vscode.env.remoteName)
+        throw new AccountError('此远程窗口无法确认 Windows VS Code 账户，请在本地或 Remote - WSL 窗口使用。');
+    const settings=vscode.workspace.getConfiguration('chatgpt');
+    if(settings.get('runCodexInWindowsSubsystemForLinux'))
+        throw new AccountError('Codex 配置为在 WSL 中运行，请通过 Remote - WSL 打开文件夹。');
+    if(settings.get('cliExecutable'))
+        throw new AccountError('无法核实自定义 Codex 程序的账户。请使用官方扩展内置的 Codex。');
+    return path.join(ext.extensionPath,'bin','windows-x86_64','codex.exe');
+}
+
+function identity(reply) {
+    const {account,userId,workspaceRouting}=reply;
+    if(!account)throw new AccountError('请先在 VS Code 的 Codex 扩展中登录，然后点击刷新。');
+    if(account.type!=='chatgpt')throw new AccountError('VS Code 当前未使用 ChatGPT 账户，无法核对个人用量和订阅额度。');
+    const accountId=workspaceRouting?.chatgptAccountId ?? account.accountId;
+    if(![accountId,userId].every(s=>typeof s==='string' && /^[a-zA-Z0-9_.:-]{1,256}$/.test(s)))
+        throw new AccountError('无法核实 VS Code 的账户和用户标识。请更新 Codex 扩展并重新登录。');
+    const email=/^([^@\s]+)@([^@\s]+)$/.exec(account.email || '');
+    const display=[email && email[1].slice(0,2)+'***@'+email[2], '账户尾号 '+accountId.slice(-6),
+        account.planType?.toUpperCase()].filter(Boolean).join(' · ');
+    return {accountId,userId,display};
+}
+
+function snapshot(reply,owner) {
+    if(reply.accountId!==owner.accountId)return null;
+    const bucket=reply.rateLimitsByLimitId?.codex ?? reply.rateLimits;
+    if(!bucket || (bucket.limitId!=null && bucket.limitId!=='codex'))return null;
+    const sample={at:Date.now()};
+    for(const key of ['primary','secondary']){
+        const w=bucket[key];
+        if(!w || ![300,10080].includes(w.windowDurationMins) || !Number.isFinite(w.usedPercent)
+            || w.usedPercent<0 || w.usedPercent>100)continue;
+        if(!(Number.isSafeInteger(w.resetsAt) && w.resetsAt*1000>sample.at) && !(w.usedPercent===0 && !w.resetsAt))continue;
+        sample[key]={windowDurationMins:w.windowDurationMins,usedPercent:w.usedPercent,resetsAt:w.resetsAt||0};
+    }
+    return sample.primary || sample.secondary ? sample : null;
+}
+
+// A new local server for each read picks up account changes made in the IDE.
+// Keep raw replies, the account key and the data root out of the webview and storage.
+async function read(vscode,version,signal,mode,interval,previous,onIdentity,start=spawn) {
+    const bin=executable(vscode);
+    const proc=start(bin,['app-server','--stdio'],{cwd:path.dirname(bin),shell:false,windowsHide:true,
+        stdio:['pipe','pipe','ignore'],signal});
+    const lines=createInterface({input:proc.stdout});
+    let sequence=0,pending,closed=false;
+    function lost(){closed=true;pending?.reject(new Error('rpc'));}
+    proc.on('error',lost);
+    proc.stdin.on('error',lost);
+    lines.on('close',lost);
+    lines.on('line',line=>{
+        if(!pending)return;
+        let msg;
+        try{msg=JSON.parse(line);}catch{return;}
+        if(msg.method || msg.id!==sequence)return;
+        if(msg.result)pending.resolve(msg.result);
+        else pending.reject(new Error('rpc'));
+    });
+    function rpc(method,params) {
+        if(closed)throw new Error('rpc');
+        const timeout=setTimeout(()=>pending?.reject(new Error('rpc')),20000);
+        return new Promise((resolve,reject)=>{
+            pending={resolve,reject};
+            proc.stdin.write(JSON.stringify({id:++sequence,method,params})+'\n');
+        }).finally(()=>{clearTimeout(timeout);pending=null;});
+    }
+    try {
+        const init=await rpc('initialize',{clientInfo:{name:'codex_accountant',title:'Codex Accountant',version},
+            capabilities:{experimentalApi:true}});
+        proc.stdin.write('{"method":"initialized","params":{}}\n');
+        const index=init.codexHome?.replace(/^\\\\\?\\/,'');
+        if(!index || !/^[a-z]:\\/i.test(index))throw new AccountError('无法识别 VS Code 的本地 Codex 数据目录。');
+        const getOwner=async()=>identity(await rpc('account/read',{refreshToken:false}));
+        const owner=await getOwner();
+        const same=other=>other && owner.accountId===other.accountId && owner.userId===other.userId;
+        const changed=!same(previous) || previous.index!==index;
+        if(changed)onIdentity();
+        let quota=changed?null:previous.quota, failed=changed?false:previous.failed;
+        if(mode==='manual' || (interval && (changed || mode==='scheduled'))){
+            let fresh;
+            try{fresh=snapshot(await rpc('account/rateLimits/read',{excludeResetCreditDetails:true}),owner);}
+            catch{fresh=null;}
+            if(!same(await getOwner()))throw new AccountError('VS Code 账户已切换，请刷新以重新读取。');
+            failed=!fresh;
+            if(fresh)quota=fresh;
+        }
+        return {...owner,index,quota,failed};
+    } finally {
+        lines.close();
+        proc.stdin.end();
+        if(proc.exitCode==null){
+            const kill=setTimeout(()=>proc.kill(),1000);
+            proc.once('exit',()=>clearTimeout(kill));
+        }
+    }
+}
+module.exports={read,AccountError};

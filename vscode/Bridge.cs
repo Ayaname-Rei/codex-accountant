@@ -28,7 +28,8 @@ namespace CodexUsageMonitor
     // One serial reader per extension host. No background UI, hooks or account requests.
     internal sealed class EditorBridge
     {
-        readonly string data,root;
+        readonly string data,root,account,user;
+        readonly Dictionary<string,Tuple<string,bool?>> ownership=new Dictionary<string,Tuple<string,bool?>>();
         readonly string catalog=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"prices.json");
         readonly Dictionary<string,MeterFile> live=new Dictionary<string,MeterFile>();
         Dictionary<string,MeterFile> cache=new Dictionary<string,MeterFile>();
@@ -36,13 +37,19 @@ namespace CodexUsageMonitor
         string cacheStamp,priceStamp;
         Prices prices;
         QuotaSample latest;
-        int gaps;
+        int gaps,unknown;
         static string Stamp(string path)
         {
             var f=new FileInfo(path);
             return f.Exists?f.LastWriteTimeUtc.Ticks+"."+f.Length:"-";
         }
-        internal EditorBridge(string data,string root){this.data=data;this.root=root;}
+        internal EditorBridge(string data,string root,string account=null,string user=null)
+        {
+            if(account!=null || user!=null)
+                if(string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(user) || string.IsNullOrEmpty(root))
+                    throw new InvalidDataException();
+            this.data=data;this.root=root;this.account=account;this.user=user;
+        }
         static void Main()
         {
             Console.InputEncoding=new UTF8Encoding(false);
@@ -56,17 +63,22 @@ namespace CodexUsageMonitor
                 {
                     if(line.Length>65536)throw new InvalidDataException();
                     var request=Ledger.Json.DeserializeObject(line) as Record;
+                    if(request==null)throw new InvalidDataException();
+                    var account=Ledger.Text(request,"accountId");
+                    var user=Ledger.Text(request,"userId");
+                    if(request.ContainsKey("accountId") && account==null)throw new InvalidDataException();
                     var dir=Ledger.Text(request,"index");
                     if(!string.IsNullOrEmpty(dir))
                     {
                         if(!System.Text.RegularExpressions.Regex.IsMatch(dir,@"^[A-Za-z]:\\") ||
-                            !File.Exists(Path.Combine(dir,"state_5.sqlite")))throw new InvalidDataException();
+                            (account==null && !File.Exists(Path.Combine(dir,"state_5.sqlite"))))throw new InvalidDataException();
                         dir=Path.GetFullPath(dir);
                     }
                     else dir=null;
-                    if(reader==null || reader.root!=dir)reader=new EditorBridge(home,dir);
+                    if(reader==null || reader.root!=dir || reader.account!=account || reader.user!=user)
+                        reader=new EditorBridge(home,dir,account,user);
                     var keys=(Ledger.Get(request,"folders") as object[]??new object[0]).OfType<string>();
-                    Console.WriteLine(Ledger.Json.Serialize(reader.Read(keys,DateTimeOffset.UtcNow)));
+                    Console.WriteLine(Ledger.Json.Serialize(reader.Read(keys,DateTimeOffset.UtcNow,Ledger.Get(request,"quota") as Record)));
                 }
                 catch(Exception)
                 {
@@ -93,6 +105,38 @@ namespace CodexUsageMonitor
             sample.ReadPool("codex",normalized);
             if(sample.Windows.Any(w=>w.Minutes==300 || w.Minutes==10080))latest=sample;
         }
+        // Only inspect the first record. No inference from filenames, cwd, email or conversation text.
+        bool? Owned(string path,string id)
+        {
+            try
+            {
+                using(var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+                using(var input=new StreamReader(stream,Encoding.UTF8))
+                {
+                    var line=new StringBuilder();
+                    int ch;
+                    while((ch=input.Read())>=0 && ch!='\n')
+                    {
+                        if(line.Length>=2097152)return null;
+                        line.Append((char)ch);
+                    }
+                    if(ch<0)return null;
+                    var header=Ledger.Json.DeserializeObject(line.ToString()) as Record;
+                    var meta=Ledger.Get(header,"payload") as Record;
+                    if(Ledger.Text(header,"type")!="session_meta" || Ledger.Text(meta,"id")!=id)return null;
+                    var client=Ledger.Text(meta,"originator");
+                    if(client!="VS Code" && client!="codex_vscode" && client!="codex_vscode_copilot" &&
+                        !(string.IsNullOrEmpty(client) && Ledger.Text(meta,"source")=="vscode"))return false;
+                    string a=Ledger.Text(meta,"creator_account_id"),u=Ledger.Text(meta,"creator_user_id");
+                    if(string.IsNullOrEmpty(a) || string.IsNullOrEmpty(u))return null;
+                    return a==account && u==user;
+                }
+            }
+            catch(ArgumentException){return null;}
+            catch(InvalidOperationException){return null;}
+            catch(IOException){return null;}
+            catch(UnauthorizedAccessException){return null;}
+        }
         IEnumerable<MeterFile> Direct(DateTimeOffset now,Dictionary<string,HistoryThread> books)
         {
             var from=now.AddDays(-31).ToUnixTimeSeconds();
@@ -103,13 +147,21 @@ namespace CodexUsageMonitor
             {
                 books.Add(t.Id,t);
                 List<string> parts;
-                if(!paths.TryGetValue(t.Id,out parts)){if(t.Total>0)gaps++;continue;}
+                if(!paths.TryGetValue(t.Id,out parts)){if(t.Total>0 && account==null)gaps++;continue;}
                 foreach(var path in parts)
                 {
                     if(path.EndsWith(".zst",StringComparison.OrdinalIgnoreCase)){gaps++;continue;}
                     seen.Add(path);
                     var f=new FileInfo(path);
                     string prefix=f.CreationTimeUtc.Ticks+".",stamp=prefix+Stamp(path);
+                    if(account!=null)
+                    {
+                        Tuple<string,bool?> match;
+                        if(!ownership.TryGetValue(path,out match) || match.Item1!=stamp)
+                            ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id));
+                        if(!match.Item2.HasValue)unknown++;
+                        if(match.Item2!=true){live.Remove(path);continue;}
+                    }
                     MeterFile file;
                     if(!live.TryGetValue(path,out file) || file.Stamp!=stamp)
                     {
@@ -124,6 +176,7 @@ namespace CodexUsageMonitor
                 }
             }
             foreach(var key in live.Keys.Where(k=>!seen.Contains(k)).ToList())live.Remove(key);
+            foreach(var key in ownership.Keys.Where(k=>!seen.Contains(k)).ToList())ownership.Remove(key);
         }
         IEnumerable<MeterFile> Desktop()
         {
@@ -158,23 +211,48 @@ namespace CodexUsageMonitor
                     tokens=r.Total,usd=r.Price,status=r.Status,speed=ResponseTiming.Throughput(r),first=ResponseTiming.First(r)}).ToArray()
             };
         }
-        internal object Read(IEnumerable<string> folders,DateTimeOffset now)
+        internal object Read(IEnumerable<string> folders,DateTimeOffset now,Record quota=null)
         {
-            gaps=0;
+            gaps=unknown=0;
             var zone=TimeSpan.FromHours(8);
             var today=now.ToOffset(zone).Date;
             var books=new Dictionary<string,HistoryThread>();
-            var history=Path.Combine(data,"PriceHistory");
-            var stamp=Stamp(Path.Combine(data,"custom-prices.json"))+(Directory.Exists(history)?
-                string.Join("|",Directory.GetFiles(history,"*.json").OrderBy(x=>x).Select(Stamp)):"");
-            if(priceStamp!=stamp)
+            if(account!=null)
             {
-                prices=new Prices(catalog,data,true);
-                parsed.Clear();
-                priceStamp=stamp;
+                if(prices==null)prices=new Prices(catalog);
+            }
+            else
+            {
+                var history=Path.Combine(data,"PriceHistory");
+                var stamp=Stamp(Path.Combine(data,"custom-prices.json"))+(Directory.Exists(history)?
+                    string.Join("|",Directory.GetFiles(history,"*.json").OrderBy(x=>x).Select(Stamp)):"");
+                if(priceStamp!=stamp)
+                {
+                    prices=new Prices(catalog,data,true);
+                    parsed.Clear();
+                    priceStamp=stamp;
+                }
             }
             var next=new Dictionary<MeterFile,List<UsageAttempt>>();
-            var files=root==null?Desktop():Direct(now,books);
+            string warning=prices.Warning;
+            IEnumerable<MeterFile> files;
+            if(account==null)files=root==null?Desktop():Direct(now,books);
+            else
+            {
+                try
+                {
+                    files=Direct(now,books).ToList();
+                    if(unknown>0)warning="已排除 "+unknown+" 个无法核实所属账户或来源的会话。";
+                }
+                catch(Exception)
+                {
+                    latest=null;
+                    live.Clear();
+                    ownership.Clear();
+                    files=new MeterFile[0];
+                    warning="暂无可读的 VS Code 计量索引，请在 Codex 中发起请求后刷新。";
+                }
+            }
             foreach(var file in files)
             {
                 if(file.Invalid)gaps++;
@@ -209,22 +287,32 @@ namespace CodexUsageMonitor
             var keys=new HashSet<string>(folders.Select(Project));
             var workspace=root!=null && keys.Count>0;
             var selected=all.Where(r=>!r.Uncertain && (!workspace || keys.Contains(books[r.Thread].ProjectKey))).ToList();
+            if(account!=null && all.Count==0 && string.IsNullOrEmpty(warning))
+                warning="近 30 天未找到与此账户和用户匹配的 Windows VS Code 请求。请核对登录信息，使用 Codex 后刷新。";
             var sample=root==null?QuotaSample.Load(data):latest;
+            var online=false;
+            if(account!=null && quota!=null && Ledger.Number(quota,"at").HasValue)
+            {
+                var stamp=DateTimeOffset.FromUnixTimeMilliseconds(Ledger.Number(quota,"at").Value);
+                var check=new QuotaSample{At=stamp};
+                check.ReadPool("codex",quota);
+                if(check.Windows.Count>0 && (sample==null || stamp>=sample.At)){sample=check;online=true;}
+            }
             var windows=new List<object>();
             if(sample!=null)
             foreach(var w in sample.Windows.Where(w=>(w.Minutes==300 || w.Minutes==10080) &&
                 (w.Id??"").StartsWith("codex/",StringComparison.OrdinalIgnoreCase)).OrderBy(w=>w.Minutes))
             {
-                bool fresh=!sample.Stale(now) && w.Reset>0 && !w.Expired(now) &&
-                    w.Reset-w.Minutes*60<=sample.At.ToUnixTimeSeconds();
-                var value=fresh?QuotaValue.Measure(all,DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes),
+                bool fresh=!sample.Stale(now) && ((online && w.Reset==0 && w.Used==0) ||
+                    (w.Reset>0 && !w.Expired(now) && w.Reset-w.Minutes*60<=sample.At.ToUnixTimeSeconds()));
+                var value=fresh && w.Reset>0?QuotaValue.Measure(all,DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes),
                     sample.At,(decimal)w.Used,(decimal)w.Left,false,null):new QuotaValue();
                 windows.Add(new {minutes=w.Minutes,remaining=w.Left,reset=w.Reset*1000,at=sample.At.ToUnixTimeMilliseconds(),
-                    fresh,capacity=value.Capacity,left=value.Remaining,priced=value.Count,missing=value.Missing});
+                    online,fresh,capacity=value.Capacity,left=value.Remaining,priced=value.Count,missing=value.Missing});
             }
             var daily=selected.GroupBy(r=>r.Time.ToOffset(zone).Date).ToDictionary(g=>g.Key,g=>g.Sum(r=>r.Total??0));
             return new {
-                source=root==null?"desktop":"direct",workspace,gaps,warning=prices.Warning,
+                source=account!=null?"vscode":root==null?"desktop":"direct",workspace,gaps,warning,
                 available=root!=null || File.Exists(dbPath) || cache.Count>0,
                 windows,at=now.ToUnixTimeMilliseconds(),last=selected.Count==0?(long?)null:selected[0].Time.ToUnixTimeMilliseconds(),
                 days=Enumerable.Range(0,7).Select(i=>{var d=today.AddDays(i-6);return new {day=d.ToString("MM-dd",CultureInfo.InvariantCulture),

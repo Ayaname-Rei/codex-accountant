@@ -16,9 +16,9 @@
 
 ## VS Code 预览版
 
-[下载 VS Code 扩展 0.2.0](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.2.0) · [使用与构建说明](vscode/README.md)
+[下载 VS Code 扩展 0.3.0](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.3.0) · [使用与构建说明](vscode/README.md)
 
-在 Windows x64 上安装后，点击状态栏查看 Token、费用、5h 与每周额度的等效总额、已用和剩余金额。普通 Windows 窗口默认读取桌面账本，也可选择本地 Codex 目录。受信任的 Remote - WSL 窗口改为统计当前发行版内的 Codex 账户，默认每 2 分钟通过 Codex 在线查询额度。将 `codexAccountant.quotaRefreshSeconds` 设为 `0` 可关闭自动查询。受限 WSL 窗口暂停计量。
+在 Windows x64 上安装后，点击状态栏查看 Token、费用、5h 与每周额度的等效总额、已用和剩余金额。0.3.0 在 Windows 窗口默认通过官方 Codex 扩展识别账户，按账户、用户和 VS Code 会话来源统计。桌面账本和本机目录改为手动选择。Remote - WSL 窗口统计当前发行版内的 Codex 账户。两种账户模式在受限窗口暂停，默认每 2 分钟通过 Codex 在线查询额度。将 `codexAccountant.quotaRefreshSeconds` 设为 `0` 可关闭自动查询。
 
 ## 快速开始
 

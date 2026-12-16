@@ -5,6 +5,7 @@ const {createInterface} = require('node:readline');
 const fs = require('node:fs');
 const path = require('node:path');
 const {randomBytes} = require('node:crypto');
+const windows = require('./windows');
 const id = 'codexAccountant.';
 const config = () => vscode.workspace.getConfiguration('codexAccountant');
 const compact = n => Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(n);
@@ -53,6 +54,10 @@ function activate(ctx) {
     const subscriptions = ctx.subscriptions;
     const file = name=>path.join(ctx.extensionPath,name);
     let index = ctx.globalState.get('index') || null;
+    let selection=ctx.globalState.get('windowsSource','vscode');
+    const accountMode=()=>!wsl() && selection==='vscode';
+    const automatic=()=>wsl() || accountMode();
+    let controller,account;
     let project = ctx.workspaceState.get('project',false);
     let child, timer, quotaTimer, deadline, panel, state = {loading:true}, busy=false, disposed=false;
     let reads=0, rendered=0, queued=null;
@@ -66,7 +71,7 @@ function activate(ctx) {
             bar.tooltip=state.error || (restricted()?'未找到 Windows 桌面账本':'点击选择 Codex 数据来源');
         } else {
             const d=state.periods[0];
-            const scope=state.workspace?'工作区':wsl()?'WSL 当前账户':'本机';
+            const scope=state.workspace?'工作区':wsl()?'WSL 当前账户':accountMode()?'VS Code 当前账户':'本机';
             const limits=state.windows.filter(w=>w.fresh);
             const quota=limits.map(w=>label(w.minutes)+' '+Number(w.remaining.toFixed(1))+'%'+
                 (mode==='quota' && w.left!=null?' ≈'+usd(w.left):'')).join(' · ');
@@ -74,7 +79,7 @@ function activate(ctx) {
             const text=mode==='quota'?(quota || '额度待更新'):mode==='cost'?cost:
                 [compact(d.tokens)+' tok',cost,quota].filter(Boolean).join(' · ');
             bar.text='$(pulse) Codex '+text;
-            bar.tooltip=[...(wsl()?['WSL · '+state.distro+' · '+state.account]:[]),scope+'今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
+            bar.tooltip=[...(wsl()?['WSL · '+state.distro+' · '+state.account]:accountMode()?['VS Code · '+state.account]:[]),scope+'今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
                 '请求 '+d.count+' 次，已计价 '+d.priced+' 次',
                 ...limits.map(w=>label(w.minutes)+' 剩余 '+Number(w.remaining.toFixed(1))+'%  ·  '+
                     (w.capacity==null?'等待有效用量':'API 剩余约 '+usd(w.left)+' / 总额约 '+usd(w.capacity))),
@@ -86,6 +91,8 @@ function activate(ctx) {
         if(panel)panel.webview.postMessage({...state,wsl:wsl(),restricted:restricted(),revision:reads});
     }
     function stop() {
+        controller?.abort();
+        controller=account=undefined;
         clearTimeout(deadline);
         queued=null;
         busy=false;
@@ -98,19 +105,36 @@ function activate(ctx) {
         state={error:message};
         draw();
     }
-    function refresh(mode='local') {
+    async function refresh(mode='local') {
         if(disposed)return;
         if(busy){
-            if(wsl() && mode!=='local' && !state.updating)queued=mode;
+            if(automatic() && mode!=='local' && queued!=='manual')queued=mode;
             return;
         }
         if(process.platform!=='win32')return fail('此版本仅支持 Windows x64 本地扩展宿主。');
-        if(wsl() && restricted())return fail('受限窗口已暂停读取 WSL 账户和用量。');
+        if(restricted() && (wsl() || selection!=='desktop'))return fail('受限窗口已暂停读取账户和会话。请在受信任窗口中使用。');
         const distro=wsl()?wslDistro():null;
         if(wsl() && !distro)return fail('无法识别 WSL 发行版，请在此窗口打开 WSL 文件夹。');
-        const sourceIndex=wsl() || restricted()?null:index;
-        const local=(wsl() || sourceIndex) && project ? folders() : [];
-        if((wsl() || sourceIndex) && project && !local.length)return fail('无法识别工作区目录，请在统计范围选择全部。');
+        const sourceIndex=!wsl() && selection==='direct'?index:null;
+        if(!automatic() && selection!=='desktop' && !sourceIndex)return fail('请重新选择数据来源。');
+        const local=(automatic() || sourceIndex) && project ? folders() : [];
+        if((automatic() || sourceIndex) && project && !local.length)return fail('无法识别工作区目录，请在统计范围选择全部。');
+        busy=true;
+        deadline=setTimeout(()=>fail('读取超时，请重试或切换数据来源。'),90000);
+        const request={index:sourceIndex,folders:local};
+        if(accountMode()){
+            const current=controller=new AbortController();
+            try {
+                const next=await windows.read(vscode,ctx.extension.packageJSON.version,current.signal,mode,quotaSeconds(),account,
+                    ()=>{if(!current.signal.aborted){state={loading:true};draw();}});
+                if(current.signal.aborted)return;
+                account=next;
+                Object.assign(request,{index:next.index,accountId:next.accountId,userId:next.userId,quota:next.quota});
+            } catch(e) {
+                if(current.signal.aborted)return;
+                return fail(e instanceof windows.AccountError?e.message:'无法查询 VS Code 账户，请确认官方 Codex 扩展可用并重试。');
+            }
+        }
         if(!child){
             try { child=launchMeter(ctx,distro); }
             catch { return fail('无法启动计量程序，请检查扩展文件。'); }
@@ -130,21 +154,19 @@ function activate(ctx) {
                     if(result.error)return fail(wsl()?result.error:'无法读取计量文件。请检查数据目录、读取权限，或稍后重试。');
                     reads++;
                     state=result;
+                    if(accountMode())Object.assign(state,{account:account.display,quotaFailed:account.failed,quotaSeconds:quotaSeconds()});
                     draw();
                     if(queued){const next=queued;queued=null;refresh(next);}
                 } catch { fail('计量程序返回的数据格式异常，请重新加载扩展。'); }
             });
         }
-        busy=true;
-        deadline=setTimeout(()=>fail('读取超时，请重试或切换数据来源。'),90000);
-        const request={index:sourceIndex,folders:local};
         if(wsl())Object.assign(request,{quotaSeconds:quotaSeconds(),forceQuota:mode==='manual',scheduled:mode==='scheduled'});
         child.stdin.write(JSON.stringify(request)+'\n');
     }
     function configure() {
         clearInterval(timer);
         clearInterval(quotaTimer);
-        if(wsl() && quotaSeconds())quotaTimer=setInterval(()=>refresh('scheduled'),quotaSeconds()*1000);
+        if(automatic() && quotaSeconds())quotaTimer=setInterval(()=>refresh('scheduled'),quotaSeconds()*1000);
         timer=setInterval(refresh, Math.max(10,config().get('refreshSeconds',30))*1000);
         draw();
     }
@@ -157,14 +179,15 @@ function activate(ctx) {
     async function source() {
         if(wsl())return vscode.window.showInformationMessage(restricted()?'受限窗口已暂停读取 WSL 数据。':
             '此窗口自动读取 WSL（'+(state.distro || wslDistro() || '未知')+'）中 Codex 当前账户的会话。额度由该发行版的 Codex 查询，切换账户后点击刷新即可。');
-        if(restricted())return vscode.window.showInformationMessage('受限窗口只读 Windows 桌面账本。');
+        if(restricted())return vscode.window.showInformationMessage('请在受信任窗口中切换数据来源。');
         const pick=await vscode.window.showQuickPick([
-            {label:'桌面账本',description:'只读 Codex 用量监控的本机账本与额度快照',direct:false},
-            {label:'直接读取 Codex 计量',description:'选择包含 state_5.sqlite 和 sessions 的本机目录',direct:true}
-        ],{title:'选择数据来源 · 不合并两个来源'});
+            {label:'VS Code 当前账户（默认）',description:'自动识别 Codex 登录，只统计该账户的 VS Code 会话',key:'vscode'},
+            {label:'桌面账本',description:'桌面应用的本机合计与额度快照，不区分账户',key:'desktop'},
+            {label:'直接读取 Codex 计量',description:'指定本机目录，不区分账户和客户端',key:'direct'}
+        ],{title:'选择数据来源 · 各来源独立统计'});
         if(!pick)return;
         let dir=null;
-        if(pick.direct){
+        if(pick.key==='direct'){
             const choices=await vscode.window.showOpenDialog({title:'选择 Codex 数据目录（如 .codex）',canSelectFiles:false,
                 canSelectFolders:true,canSelectMany:false,openLabel:'读取其中的本机计量记录'});
             if(!choices)return;
@@ -174,22 +197,24 @@ function activate(ctx) {
                 return vscode.window.showWarningMessage('请选择含 state_5.sqlite 和 sessions 的本地 Codex 数据目录。');
             dir=folder.fsPath;
         }
-        index=dir;
-        await ctx.globalState.update('index',index || undefined);
+        if(dir){index=dir;await ctx.globalState.update('index',dir);}
+        selection=pick.key;
         reset();
+        configure();
+        await ctx.globalState.update('windowsSource',selection);
     }
     async function scope() {
         if(wsl() && restricted())return vscode.window.showInformationMessage('受限窗口已暂停读取 WSL 数据。');
-        if(restricted())return vscode.window.showInformationMessage('受限窗口仅显示 Windows 本机合计。');
-        if(!wsl() && !index)return vscode.window.showInformationMessage('桌面账本显示本机合计。选择直接读取 Codex 计量后可按工作区筛选。','选择来源')
+        if(restricted())return vscode.window.showInformationMessage('请在受信任窗口中切换统计范围。');
+        if(!automatic() && selection==='desktop')return vscode.window.showInformationMessage('桌面账本显示本机合计。切换数据来源后可按工作区筛选。','选择来源')
             .then(action=>action && source());
-        const opts=[{label:wsl()?'WSL 当前账户全部':'本机全部',filter:false}];
+        const opts=[{label:wsl()?'WSL 当前账户全部':accountMode()?'VS Code 当前账户全部':'本机全部',filter:false}];
         if(folders().length)opts.push({label:'当前工作区',description:'按工作区根目录精确匹配，额度保持全局',filter:true});
         const pick=await vscode.window.showQuickPick(opts,{title:'统计范围'});
         if(!pick)return;
         project=pick.filter;
         await ctx.workspaceState.update('project',project);
-        if(wsl()){
+        if(automatic()){
             if(busy)queued=queued || 'local';
             else refresh();
         } else reset();
@@ -213,6 +238,7 @@ function activate(ctx) {
     for(const [key,fn] of Object.entries({open,refresh:()=>refresh('manual'),source,scope}))
         subscriptions.push(vscode.commands.registerCommand(id+key,fn));
     subscriptions.push(bar,vscode.workspace.onDidChangeConfiguration(e=>{
+        if(accountMode() && (e.affectsConfiguration('chatgpt.cliExecutable') || e.affectsConfiguration('chatgpt.runCodexInWindowsSubsystemForLinux')))reset();
         if(e.affectsConfiguration('codexAccountant')){configure();refresh();}
     }),vscode.workspace.onDidChangeWorkspaceFolders(reset),vscode.workspace.onDidGrantWorkspaceTrust(reset),
     vscode.window.onDidChangeWindowState(e=>{if(e.focused)refresh();}),
@@ -222,6 +248,6 @@ function activate(ctx) {
     // Integration checks can observe readiness, never paths, costs, or usage data.
     return Object.freeze({health:()=>({reads,rendered,available:!!state.available,
         statusReady:!!state.available && config().get('statusBar','summary')!=='hidden',
-        restricted:restricted(),wsl:wsl(),desktop:state.source==='desktop'})});
+        restricted:restricted(),wsl:wsl(),desktop:state.source==='desktop',vscode:state.source==='vscode'})});
 }
 module.exports={activate};
