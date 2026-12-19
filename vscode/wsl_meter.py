@@ -46,7 +46,7 @@ def identity(home):
 
 def cost(prices, model, tier, inp, cached, writes, out):
     rates = prices['models'].get(model, {})
-    tier = {'priority': 'fast', 'default': 'standard'}.get(tier, tier)
+    tier = {'priority': 'fast', 'default': 'standard', 'auto': 'standard'}.get(tier, tier)
     rate = rates.get(tier or 'standard')
     if not rate or inp + out == 0:
         return None
@@ -57,8 +57,24 @@ def cost(prices, model, tier, inp, cached, writes, out):
             + writes * (rate.get('cache_write') or price) + out * rate['output']) / prices['unit_tokens']
 
 
+def usage_row(usage, at, cwd, model, tier, prices):
+    inp, out = usage['input_tokens'], usage['output_tokens']
+    cached = usage.get('cached_input_tokens', 0)
+    writes = usage.get('cache_write_input_tokens', 0)
+    count = usage.get('total_tokens', inp + out)
+    if not all(type(v) is int and 0 <= v <= 100_000_000_000 for v in (inp, out, cached, writes, count)):
+        raise ValueError('invalid token count')
+    if count == 0 or inp + out == 0 or cached + writes > inp:
+        raise ValueError('invalid token split')
+    return dict(at=at, cwd=cwd, model=model, tokens=count, input=inp, cached=cached, output=out,
+                usd=cost(prices, model, tier, inp, cached, writes, out))
+
+
 def parse_session(path, owner, prices):
-    calls, limits = [], {}
+    calls, exact, limits = [], [], {}
+    thread = session = None
+    fork = has_explicit = False
+    seen = set()
     model, tier, cwd, previous = '未知', None, None, None
     gaps = 0
     start_ordinal = 0
@@ -68,7 +84,7 @@ def parse_session(path, owner, prices):
             if ordinal < start_ordinal:
                 continue
             # Skip messages, generated text and tool results.
-            if not any(key in raw[:160] for key in (b'"session_meta"', b'"turn_context"', b'"event_msg"')):
+            if not any(key in raw[:160] for key in (b'"session_meta"', b'"turn_context"', b'"event_msg"', b'"token_usage_record"')):
                 continue
             if b'"event_msg"' in raw[:100] and not any(
                     key in raw[:300] for key in (b'"token_count"', b'"thread_settings_applied"')):
@@ -76,23 +92,56 @@ def parse_session(path, owner, prices):
             try:
                 event = json.loads(raw)
                 kind, data = event['type'], event['payload']
+                if cwd is None and (ordinal != 0 or kind != 'session_meta'):
+                    return [], {}, 0, 1
+                if kind != 'session_meta' and any(data.get(k) and data[k] != owner[i] for k, i in (
+                        ('account_id', 0), ('chatgpt_account_id', 0), ('creator_account_id', 0),
+                        ('user_id', 1), ('creator_user_id', 1))):
+                    # The surrounding snapshots do not prove ownership after an identity conflict.
+                    return [], {}, 0, 1
                 if kind == 'session_meta':
                     ids = data.get('creator_account_id'), data.get('creator_user_id')
                     if not all(ids):
                         return [], {}, 0, 1
                     if ids != owner[:2]:
                         return [], {}, 0, 0
+                    if cwd is not None:
+                        continue
+                    thread, session = data.get('id'), data.get('session_id')
+                    fork = bool(data.get('forked_from_id') or data.get('parent_thread_id'))
                     start_ordinal = int(data.get('subagent_history_start_ordinal') or 0)
                     cwd = os.path.normpath(data['cwd'])
                     model = data.get('model') or model
                 elif kind == 'event_msg' and data.get('type') == 'thread_settings_applied':
-                    settings = data.get('thread_settings') or {}
-                    tier = settings.get('service_tier', tier)
+                    settings = data.get('thread_settings') or data.get('settings') or {}
+                    tier = data.get('service_tier', settings.get('service_tier', tier))
                     model = settings.get('model') or model
                 elif kind == 'turn_context':
                     model = data.get('model') or model
                     tier = data.get('service_tier') or tier
+                elif kind == 'token_usage_record':
+                    has_explicit = True
+                    if not thread or data.get('thread_id') != thread:
+                        continue
+                    if session and data.get('session_id') and data['session_id'] != session:
+                        continue
+                    response = data.get('response_id')
+                    if not isinstance(response, str) or not response:
+                        gaps += 1
+                        continue
+                    if response in seen:
+                        continue
+                    at = int(datetime.fromisoformat(event['timestamp'].replace('Z', '+00:00')).timestamp() * 1000)
+                    row = usage_row(data['usage'], at, cwd, data.get('model') or model,
+                                    data.get('service_tier') or tier, prices)
+                    seen.add(response)
+                    row['_response'] = response
+                    exact.append(row)
                 elif kind == 'event_msg' and data.get('type') == 'token_count' and cwd:
+                    # A fork may replay thousands of parent snapshots with new timestamps.
+                    # Without a boundary, only trust quota after the first owned response.
+                    if fork and not start_ordinal and not exact:
+                        continue
                     at = int(datetime.fromisoformat(event['timestamp'].replace('Z', '+00:00')).timestamp() * 1000)
                     rate = data.get('rate_limits') or {}
                     plan = (rate.get('plan_type') or '').lower()
@@ -114,27 +163,20 @@ def parse_session(path, owner, prices):
                     last = info.get('last_token_usage')
                     total = (info.get('total_token_usage') or {}).get('total_tokens')
                     # A quota update often repeats the preceding usage snapshot.
-                    if not last or (total is not None and total == previous):
+                    if has_explicit or not last or (total is not None and total == previous):
                         continue
                     previous = total
-                    inp, out = last['input_tokens'], last['output_tokens']
-                    count = last.get('total_tokens', inp + out)
-                    if count <= 0:
-                        continue
-                    cached = min(inp, last.get('cached_input_tokens', 0))
-                    writes = min(inp - cached, last.get('cache_write_input_tokens', 0))
-                    usd = cost(prices, model, tier, inp, cached, writes, out)
-                    calls.append(dict(at=at, cwd=cwd, model=model, tokens=count, input=inp,
-                                      cached=cached, output=out, usd=usd))
+                    calls.append(usage_row(last, at, cwd, model, tier, prices))
             except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
                 gaps += 1
                 if cwd is None:
                     break
-    return calls, limits, gaps, int(cwd is None)
+    return exact if has_explicit else calls, limits, gaps, int(cwd is None)
 
 
 def records(home, owner, prices, start):
     calls, limits, live = [], {}, set()
+    seen = set()
     gaps = unknown = 0
     for folder in ('sessions', 'archived_sessions'):
         for path in (home / folder).rglob('rollout-*.jsonl*'):
@@ -153,7 +195,15 @@ def records(home, owner, prices, start):
                 items, windows, missing, unattributed = CACHE[path][1]
                 gaps += missing
                 unknown += unattributed
-                calls.extend(c for c in items if c['at'] >= start)
+                for c in items:
+                    if c['at'] < start:
+                        continue
+                    response = c.get('_response')
+                    if response:
+                        if response in seen:
+                            continue
+                        seen.add(response)
+                    calls.append(c)
                 for minutes, snapshot in windows.items():
                     if minutes not in limits or snapshot[0] > limits[minutes][0]:
                         limits[minutes] = snapshot
@@ -223,7 +273,7 @@ def fetch_limits(home, owner):
         signal.alarm(20)
         try:
             rpc('initialize', dict(clientInfo=dict(name='codex_accountant', title='Codex Accountant',
-                                                   version='0.4.0'), capabilities={}), 1)
+                                                   version='0.4.1'), capabilities={}), 1)
             rpc('initialized', {})
             raw = rpc('account/rateLimits/read', {}, 2)
         finally:
@@ -308,7 +358,8 @@ def report(home, prices, folders, now, live=None, expected=None):
         day = datetime.fromtimestamp((start + ZONE)/1000, timezone.utc).strftime('%m-%d')
         days.append(dict(day=day, tokens=sum(c['tokens'] for c in calls if start <= c['at'] < start + DAY)))
     warning = '已排除 %d 个无法确认所属账户的会话。' % unknown if unknown else ''
-    scope = hashlib.sha256(json.dumps([str(home), owner]).encode()).hexdigest() if owner[2] else None
+    # Never blend the old snapshot-based fork overcounts into corrected estimates.
+    scope = hashlib.sha256(json.dumps(['responses-v2', str(home), owner]).encode()).hexdigest() if owner[2] else None
     return dict(available=True, source='wsl', account=display,
                 historyScope=scope, prior=prior, daily=daily,
                 workspace=bool(folders), periods=periods, windows=windows, days=days, at=now,

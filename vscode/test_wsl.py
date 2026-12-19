@@ -37,6 +37,51 @@ def parse(account, user, plan='plus'):
     path.open.return_value = io.BytesIO("\n".join(lines).encode())
     return meter.parse_session(path, owner, prices)
 
+
+def fork_cases():
+    meta = event('session_meta', id='child', session_id='session', creator_account_id=owner[0],
+                 creator_user_id=owner[1], cwd='/demo', forked_from_id='parent', model='demo')
+    usage = dict(input_tokens=1000, cached_input_tokens=400, output_tokens=100)
+    def snap(i):
+        return event('event_msg', type='token_count',
+                     info=dict(last_token_usage=usage, total_token_usage=dict(total_tokens=1100*i)),
+                     rate_limits=dict(plan_type='plus', primary=dict(window_minutes=300,
+                                      used_percent=25, resets_at=now//1000+600)))
+
+    def exact(response, **kw):
+        fields = dict(thread_id='child', session_id='session', response_id=response, usage=usage)
+        return event('token_usage_record', **dict(fields, **kw))
+
+    def read(lines):
+        path = Mock()
+        path.open.return_value = io.BytesIO('\n'.join(lines).encode())
+        return meter.parse_session(path, owner, prices)
+
+    replay = [meta] + [snap(i) for i in range(1, 942)]
+    copied = exact('parent-r', thread_id='parent')
+    own = exact('r1')
+    result = read(replay + [copied, own, own, exact('r2'), exact('session2', session_id='other')])
+    assert not read([meta, own, exact('foreign', account_id='other'), snap(1)])[0]
+    assert not read([meta, own, exact('wrong', user_id='other-user')])[0]
+    assert len(result[0]) == 2 and not result[1] and not result[2]
+    assert meter.charges(result[0])['usd'] == 2
+    assert read(replay)[0] == []
+    assert not read([meta, copied, snap(1)])[0]
+    assert not read([meta.replace(owner[0], 'other-account'), own])[0]
+    local = read([meta, own, snap(1), snap(2), exact('r2')])
+    assert len(local[0]) == 2 and local[1][300][2] == 25
+    main = event('session_meta', id='child', creator_account_id=owner[0], creator_user_id=owner[1],
+                 cwd='/demo', model='demo')
+    assert len(read([main, snap(1), own, snap(2), exact('r2')])[0]) == 2
+    assert len(read([main, snap(1), snap(1), snap(2)])[0]) == 2
+    with patch.object(Path, 'rglob', return_value=[Path('fixture.jsonl')]), \
+            patch.object(Path, 'stat', return_value=SimpleNamespace(st_mtime=1, st_ino=1, st_size=1, st_mtime_ns=1)), \
+            patch.object(Path, 'is_symlink', return_value=False), patch.dict(namespace, parse_session=lambda *_: local):
+        merged, _, _, _ = meter.records(home, owner, prices, 0)
+        assert len(merged) == 2
+        assert 'r1' not in json.dumps(meter.period(merged))
+    print('PASS WSL fork replay, owner filtering, explicit usage, duplicate responses and legacy snapshots')
+
 # Simulate Linux paths and process inputs even when the package is built on Windows.
 fake_os = SimpleNamespace(path=posixpath, getenv=lambda key: "Demo", environ={"CODEX_HOME": "synthetic"})
 namespace = meter.report.__globals__
@@ -44,6 +89,7 @@ with patch.object(PurePosixPath, 'resolve', lambda p: p, create=True):
     assert not meter.separate_home(PurePosixPath('/mnt/d/shared'))
     assert meter.separate_home(PurePosixPath('/home/example/.codex'))
 with patch.dict(namespace, os=fake_os):
+    fork_cases()
     assert not parse("other", owner[1])[0] and not parse(owner[0], "other")[0]
     assert parse(None, None)[3] == 1
     assert not parse(*owner[:2], 'pro')[1]
