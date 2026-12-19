@@ -28,7 +28,8 @@ namespace CodexUsageMonitor
     // One serial reader per extension host. No background UI, hooks or account requests.
     internal sealed class EditorBridge
     {
-        readonly string data,root,account,user;
+        readonly string data,root,account,user,plan;
+        readonly Dictionary<MeterFile,Dictionary<string,QuotaSample>> snapshots=new Dictionary<MeterFile,Dictionary<string,QuotaSample>>();
         readonly Dictionary<string,Tuple<string,bool?>> ownership=new Dictionary<string,Tuple<string,bool?>>();
         readonly string catalog=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"prices.json");
         readonly Dictionary<string,MeterFile> live=new Dictionary<string,MeterFile>();
@@ -43,18 +44,17 @@ namespace CodexUsageMonitor
             var f=new FileInfo(path);
             return f.Exists?f.LastWriteTimeUtc.Ticks+"."+f.Length:"-";
         }
-        internal EditorBridge(string data,string root,string account=null,string user=null)
+        internal EditorBridge(string data,string root,string account=null,string user=null,string plan=null)
         {
             if(account!=null || user!=null)
                 if(string.IsNullOrWhiteSpace(account) || string.IsNullOrWhiteSpace(user) || string.IsNullOrEmpty(root))
                     throw new InvalidDataException();
-            this.data=data;this.root=root;this.account=account;this.user=user;
+            this.data=data;this.root=root;this.account=account;this.user=user;this.plan=plan;
         }
         static void Main()
         {
             Console.InputEncoding=new UTF8Encoding(false);
             Console.OutputEncoding=new UTF8Encoding(false);
-            var home=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexUsageMonitor","Data");
             EditorBridge reader=null;
             string line;
             while((line=Console.ReadLine())!=null)
@@ -75,8 +75,12 @@ namespace CodexUsageMonitor
                         dir=Path.GetFullPath(dir);
                     }
                     else dir=null;
-                    if(reader==null || reader.root!=dir || reader.account!=account || reader.user!=user)
-                        reader=new EditorBridge(home,dir,account,user);
+                    var plan=Ledger.Text(request,"plan");
+                    if(reader==null || reader.root!=dir || reader.account!=account || reader.user!=user || reader.plan!=plan)
+                    {
+                        var home=account!=null?null:Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexUsageMonitor","Data");
+                        reader=new EditorBridge(home,dir,account,user,plan);
+                    }
                     var keys=(Ledger.Get(request,"folders") as object[]??new object[0]).OfType<string>();
                     Console.WriteLine(Ledger.Json.Serialize(reader.Read(keys,DateTimeOffset.UtcNow,Ledger.Get(request,"quota") as Record)));
                 }
@@ -88,10 +92,12 @@ namespace CodexUsageMonitor
             }
         }
         // Only the two Codex percentages and reset times survive a token_count event.
-        void Limits(DateTimeOffset at,Record limits)
+        void Limits(DateTimeOffset at,Record limits,Dictionary<string,QuotaSample> periods)
         {
             var pool=Ledger.Text(limits,"limit_id");
-            if((pool!=null && pool!="codex") || (latest!=null && at<=latest.At) || at>DateTimeOffset.UtcNow)return;
+            if((pool!=null && pool!="codex") || at>DateTimeOffset.UtcNow)return;
+            var tier=Ledger.Text(limits,"plan_type");
+            if(!string.IsNullOrEmpty(plan) && !string.IsNullOrEmpty(tier) && !string.Equals(plan,tier,StringComparison.OrdinalIgnoreCase))return;
             var sample=new QuotaSample{At=at};
             var normalized=new Record();
             foreach(string slot in new[]{"primary","secondary"})
@@ -103,7 +109,18 @@ namespace CodexUsageMonitor
                     {"resetsAt",Ledger.Get(source,"resets_at")}};
             }
             sample.ReadPool("codex",normalized);
-            if(sample.Windows.Any(w=>w.Minutes==300 || w.Minutes==10080))latest=sample;
+            foreach(var w in sample.Windows.Where(w=>w.Minutes==300 || w.Minutes==10080))
+            {
+                if(w.Reset<=at.ToUnixTimeSeconds() || w.Reset-w.Minutes*60>at.ToUnixTimeSeconds())continue;
+                if(periods==null){if(latest==null || at>latest.At)latest=sample;continue;}
+                // Untagged snapshots can supply the current percentage, never seed past plans.
+                var key=w.Minutes+"|"+(string.IsNullOrEmpty(tier)?"current":w.Reset.ToString());
+                QuotaSample old;
+                if(periods.TryGetValue(key,out old) && old.At>=at)continue;
+                var entry=new QuotaSample{At=at,Owner=tier};
+                entry.Windows.Add(w);
+                periods[key]=entry;
+            }
         }
         // Only inspect the first record. No inference from filenames, cwd, email or conversation text.
         bool? Owned(string path,string id)
@@ -166,7 +183,11 @@ namespace CodexUsageMonitor
                     if(!live.TryGetValue(path,out file) || file.Stamp!=stamp)
                     {
                         if(file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(prefix,StringComparison.Ordinal))
-                            file=new MeterFile{OnLimits=Limits};
+                        {
+                            var cycles=account==null?null:new Dictionary<string,QuotaSample>();
+                            file=new MeterFile{OnLimits=(at,limits)=>Limits(at,limits,cycles)};
+                            if(cycles!=null)snapshots[file]=cycles;
+                        }
                         file.Append(path,t,f.Length,null);
                         file.Stamp=stamp;
                         live[path]=file;
@@ -247,6 +268,7 @@ namespace CodexUsageMonitor
                 catch(Exception)
                 {
                     latest=null;
+                    snapshots.Clear();
                     live.Clear();
                     ownership.Clear();
                     files=new MeterFile[0];
@@ -272,9 +294,10 @@ namespace CodexUsageMonitor
                 }
             }
             parsed=next;
+            foreach(var key in snapshots.Keys.Where(k=>!next.ContainsKey(k)).ToList())snapshots.Remove(key);
             foreach(var book in books.Values)book.Rows=HistorySync.Normalize(book.Rows);
             var hooks=new List<UsageAttempt>();
-            string dbPath=Path.Combine(data,"usage.sqlite");
+            string dbPath=root==null?Path.Combine(data,"usage.sqlite"):null;
             if(root==null && File.Exists(dbPath))
             {
                 using(var db=Ledger.OpenForEditor(dbPath))hooks=db.Attempts(prices)
@@ -289,32 +312,61 @@ namespace CodexUsageMonitor
             var selected=all.Where(r=>!r.Uncertain && (!workspace || keys.Contains(books[r.Thread].ProjectKey))).ToList();
             if(account!=null && all.Count==0 && string.IsNullOrEmpty(warning))
                 warning="近 30 天未找到与此账户和用户匹配的 Windows VS Code 请求。请核对登录信息，使用 Codex 后刷新。";
-            var sample=root==null?QuotaSample.Load(data):latest;
-            var online=false;
+            var samples=new List<QuotaSample>();
+            var prior=new List<object>();
+            var local=root==null?QuotaSample.Load(data):latest;
+            if(local!=null)samples.Add(local);
+            if(account!=null)
+            {
+                var first=new DateTimeOffset(today.AddDays(-29),zone);
+                var cycles=snapshots.Values.SelectMany(d=>d.Values).Where(s=>s.At>=first && s.At<=now)
+                    .GroupBy(s=>s.Windows[0].Minutes+"|"+s.Windows[0].Reset)
+                    .Select(g=>g.OrderByDescending(s=>s.At).First()).OrderByDescending(s=>s.At).Take(180).ToList();
+                samples.AddRange(cycles.GroupBy(s=>s.Windows[0].Minutes).Select(g=>g.First()));
+                foreach(var s in cycles)
+                {
+                    var slot=s.Windows[0];
+                    var start=DateTimeOffset.FromUnixTimeSeconds(slot.Reset).AddMinutes(-slot.Minutes);
+                    if(start<first || slot.Used<=0 || string.IsNullOrEmpty(plan) ||
+                        !string.Equals(plan,s.Owner,StringComparison.OrdinalIgnoreCase))continue;
+                    var value=QuotaValue.Measure(all,start,s.At,(decimal)slot.Used,(decimal)slot.Left,false,null);
+                    if(value.Cost>0)prior.Add(new {minutes=slot.Minutes,reset=slot.Reset*1000,at=s.At.ToUnixTimeMilliseconds(),
+                        remaining=slot.Left,spent=value.Cost,priced=value.Count,missing=value.Missing});
+                }
+            }
+            QuotaSample remote=null;
             if(account!=null && quota!=null && Ledger.Number(quota,"at").HasValue)
             {
                 var stamp=DateTimeOffset.FromUnixTimeMilliseconds(Ledger.Number(quota,"at").Value);
                 var check=new QuotaSample{At=stamp};
                 check.ReadPool("codex",quota);
-                if(check.Windows.Count>0 && (sample==null || stamp>=sample.At)){sample=check;online=true;}
+                if(check.Windows.Count>0 && stamp<=now){remote=check;samples.Add(check);}
             }
             var windows=new List<object>();
-            if(sample!=null)
-            foreach(var w in sample.Windows.Where(w=>(w.Minutes==300 || w.Minutes==10080) &&
-                (w.Id??"").StartsWith("codex/",StringComparison.OrdinalIgnoreCase)).OrderBy(w=>w.Minutes))
+            foreach(var item in samples.SelectMany(s=>s.Windows.Select(win=>new {sample=s,win}))
+                .Where(x=>(x.win.Minutes==300 || x.win.Minutes==10080) && (x.win.Id??"").StartsWith("codex/",StringComparison.OrdinalIgnoreCase))
+                .GroupBy(x=>x.win.Minutes).OrderBy(g=>g.Key)
+                .Select(g=>g.OrderByDescending(x=>x.sample.At).ThenByDescending(x=>x.sample==remote).First()))
             {
+                var sample=item.sample;
+                var w=item.win;
+                var online=sample==remote;
                 bool fresh=!sample.Stale(now) && ((online && w.Reset==0 && w.Used==0) ||
                     (w.Reset>0 && !w.Expired(now) && w.Reset-w.Minutes*60<=sample.At.ToUnixTimeSeconds()));
                 var value=fresh && w.Reset>0?QuotaValue.Measure(all,DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes),
                     sample.At,(decimal)w.Used,(decimal)w.Left,false,null):new QuotaValue();
                 windows.Add(new {minutes=w.Minutes,remaining=w.Left,reset=w.Reset*1000,at=sample.At.ToUnixTimeMilliseconds(),
-                    online,fresh,capacity=value.Capacity,left=value.Remaining,priced=value.Count,missing=value.Missing});
+                    online,fresh,capacity=value.Capacity,left=value.Remaining,priced=value.Count,missing=value.Missing,
+                    spent=value.Capacity.HasValue?(decimal?)value.Cost:null});
             }
             var daily=selected.GroupBy(r=>r.Time.ToOffset(zone).Date).ToDictionary(g=>g.Key,g=>g.Sum(r=>r.Total??0));
+            var totals=account==null?null:all.Where(r=>!r.Uncertain).GroupBy(r=>r.Time.ToOffset(zone).Date)
+                .Select(g=>new {day=(g.Key-new DateTime(1970,1,1)).Days,tokens=g.Sum(r=>r.Total??0),count=g.Count(),
+                    priced=g.Count(r=>r.Price.HasValue),usd=g.Any(r=>r.Price.HasValue)?g.Sum(r=>r.Price):null}).ToArray();
             return new {
                 source=account!=null?"vscode":root==null?"desktop":"direct",workspace,gaps,warning,
                 available=root!=null || File.Exists(dbPath) || cache.Count>0,
-                windows,at=now.ToUnixTimeMilliseconds(),last=selected.Count==0?(long?)null:selected[0].Time.ToUnixTimeMilliseconds(),
+                windows,prior,daily=totals,at=now.ToUnixTimeMilliseconds(),last=selected.Count==0?(long?)null:selected[0].Time.ToUnixTimeMilliseconds(),
                 days=Enumerable.Range(0,7).Select(i=>{var d=today.AddDays(i-6);return new {day=d.ToString("MM-dd",CultureInfo.InvariantCulture),
                     tokens=daily.ContainsKey(d)?daily[d]:0};}).ToArray(),
                 periods=new[]{1,7,30}.Select(n=>Summary(selected.Where(r=>r.Time.ToOffset(zone).Date>=today.AddDays(1-n)).ToList(),today)).ToArray()

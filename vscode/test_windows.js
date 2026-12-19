@@ -63,6 +63,10 @@ async function main(){
     const manual=await query([who(next)],first,'local',0);
     assert.ok(manual.changed && !manual.quota);
     await assert.rejects(query([who(owner),limits(quota),who(next)]),/切换/);
+    const changedPlan={...owner,account:{...owner.account,planType:'pro'}};
+    const updated=await query([who(changedPlan)],first,'local',0);
+    assert.ok(updated.changed && !updated.quota && updated.plan==='pro');
+    await assert.rejects(query([who(owner),limits(quota),who(changedPlan)]),/切换/);
     await assert.rejects(query([who({account:null})]),/登录/);
     await assert.rejects(query([who({account:{type:'apiKey'}})]),/ChatGPT/);
     await assert.rejects(query([who({...owner,userId:null})]),/核实/);

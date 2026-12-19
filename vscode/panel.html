@@ -33,6 +33,7 @@ progress::-webkit-progress-bar{background:color-mix(in srgb,var(--vscode-foregro
 progress::-webkit-progress-value{background:var(--mint);border-radius:8px}
 .low::-webkit-progress-value{background:var(--vscode-charts-orange)}
 .detail{margin-top:8px}.table{overflow:auto;margin-top:8px}
+details{margin-top:16px}summary{cursor:pointer;color:var(--accent)}
 table{border-collapse:collapse;width:100%;text-align:right;white-space:nowrap}td,th{padding:8px 10px;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left;padding-left:0}th{font-weight:400;font-size:12px;color:var(--dim)}
 footer{margin-top:20px;line-height:1.8}#message{margin-top:13px}
 @media(max-width:480px){body{padding:0 12px 20px}.card{padding:11px}#bars{gap:2px}#bars div{font-size:10px}nav{gap:4px}button{padding:4px 7px}}
@@ -47,6 +48,7 @@ footer{margin-top:20px;line-height:1.8}#message{margin-top:13px}
 <div class="row" id="quotaInfo"><h2>账户额度 · API 等效金额</h2><small id="poll"></small></div>
 <div class="grid" id="limits"></div>
 <section class="card"><div class="row"><h2>近 7 天 Token</h2><span class="muted" id="total"></span></div><div id="bars"></div></section>
+<details id="history" hidden><summary>本地计量历史 · 全部工作区 · 近 30 天</summary><div id="ledger" class="table"></div></details>
 <section><h2>模型用量</h2><div id="models" class="table"></div></section>
 <section><h2>最近请求</h2><div id="calls" class="table"></div></section>
 <footer id="notes">统计日按 UTC+08 划分。额度按本机全部已计价费用和同期消耗比例粗估，假设本机使用同一账户，两个窗口不可相加。缺价和缺失记录可能使金额偏低。<br>均速含等待时间，首字为桌面端已记录的观测值。缺少计时或价格时显示“—”。</footer>
@@ -80,7 +82,11 @@ function quota(w){
  const box=el('div',null,'card');
  const name=w.minutes===300?'5 小时':'每周';
  const pct=Number(w.remaining.toFixed(1));
- box.append(row(el('h2',name+'额度'),el('strong',w.fresh?'剩余 '+pct+'%':data.account?'上次剩余 '+pct+'%':'快照过期','quota')));
+ box.append(row(el('h2',name+'额度'),el('strong',w.fresh?'剩余 '+pct+'%':w.expired?'周期已结束':data.account?'上次剩余 '+pct+'%':'快照过期','quota')));
+ if(w.label){
+  const count=w.historyCount?' · '+w.historyCount+' 个历史周期 · 最近 '+date(w.historyAt):'';
+  box.append(el('p',w.label+count,'detail '+(w.fresh && w.capacity!=null?'accent':'warn')));
+ }
  if(w.fresh){
   const p=el('progress');p.max=100;p.value=pct;p.setAttribute('aria-label',name+'剩余额度');
   if(pct<=15)p.className='low';box.append(p);
@@ -96,11 +102,15 @@ function quota(w){
   box.append(row(el('span','已用 '+used+'% · 已计价 '+w.priced+'/'+(w.priced+w.missing)+' 次','muted'),
                  el('span',w.reset?date(w.reset)+' 重置':'等待首次使用','muted')));
   const hint=w.capacity==null?(pct===100?'等待首次可见消耗后估算总额':'缺少同期已计价费用'):
+      w.partial?'部分请求缺价，估值可能偏低':w.historyCount?'金额按估算总额和当前额度比例折算':
       used<5?'刚开始使用，百分比取整对估算影响较大':'';
   if(hint)box.append(el('p',hint,'detail warn'));
+ }else if(w.label && w.capacity!=null){
+  box.append(el('p','历史总额约 '+usd(w.capacity)+(w.left==null?'':' · 当时剩余约 '+usd(w.left)),'detail'));
+  box.append(el('p','仅供参考，刷新后查看当前余额。','detail muted'));
  }
- const source=w.online?'Codex 在线查询':data.wsl?'WSL 会话记录':data.source==='vscode'?'VS Code 会话记录':'本机快照';
- box.append(el('p',source+' · '+date(w.at)+(w.fresh?'':' · 已过期，等待更新'),'detail muted'));
+ const source=w.fromCache?'本地历史记录':w.online?'Codex 在线查询':data.wsl?'WSL 会话记录':data.source==='vscode'?'VS Code 会话记录':'本机快照';
+ box.append(el('p',source+' · '+date(w.at)+(w.fresh?'':' · 等待更新'),'detail muted'));
  return box;
 }
 function render(){
@@ -113,14 +123,17 @@ function render(){
    d.source==='direct'?'本机目录 · 全部账户':'桌面账本 · 全部账户';
  $('meta').textContent=(d.restricted?'受限模式 · ':'')+(empty?'等待数据':origin+' · 最近请求 '+date(d.last)+' · 读取 '+date(d.at).slice(-5));
  const message=d.loading?'正在读取本机计量…':d.error||(!d.available?(d.restricted?'未找到 Windows 桌面账本。':'未找到桌面账本。点击“数据来源”选择本机 Codex 数据目录。'):
- [d.warning,d.gaps?'有 '+d.gaps+' 项历史缺失、压缩或无法解析，统计可能偏低。':''].filter(Boolean).join(' '));
+ [d.warning,d.storageFailed?'本地历史保存失败，本次仍可查看。':'',d.gaps?'有 '+d.gaps+' 项历史缺失、压缩或无法解析，统计可能偏低。':''].filter(Boolean).join(' '));
  $('message').textContent=message;
  $('message').className=message?'warn':'';
  if(empty)return;
  $('range').textContent=d.workspace?'当前工作区':d.wsl?'WSL 当前账户全部':ide?'VS Code 当前账户全部':'本机全部';
  $('poll').textContent=d.account?(d.updating?'正在查询 Codex 额度…':d.quotaFailed?'在线查询失败，仅显示可核实的记录':
    d.quotaSeconds?'每 '+d.quotaSeconds/60+' 分钟查询 · 点击刷新可立即更新':'手动查询'):'本机计量';
- $('notes').textContent=d.account?'额度比例为账户整体用量。等效总额按'+(ide?'本机 VS Code':'本发行版')+'当前账户全部工作区的同期已计价费用除以账户已用比例估算。其他客户端或设备的消耗、缺价和百分比取整都会影响金额。两个周期不可相加。统计时间为 UTC+08。':localNotes;
+ $('notes').textContent=d.account?'额度比例属于整个账户。当期估算按'+(ide?'本机 VS Code':'本发行版')+'当前账户全部工作区的同期已计价费用除以已用比例计算。当期样本不足时参考同一套餐的历史周期中位数。其他设备的消耗、缺价和百分比取整都会影响金额。两个周期不可相加。统计时间为 UTC+08。':localNotes;
+ $('history').hidden=!d.ledger?.length;
+ table('ledger',['日期','Token','已计价 / 请求','API 估值'],(d.ledger||[]).map(r=>[
+    new Date(r.day*86400000).toISOString().slice(0,10),num(r.tokens),r.priced+' / '+r.count,usd(r.usd)]));
  const v=d.periods[range];
  tabs.forEach((t,i)=>t.setAttribute('aria-pressed',String(i===range)));
  const cards=[['Token 总量',compact(v.tokens),num(v.tokens)+' Token'],['API 估值',usd(v.usd),'已计价 '+v.priced+'/'+v.count+' 次'],

@@ -37,7 +37,7 @@ function identity(reply) {
     const email=/^([^@\s]+)@([^@\s]+)$/.exec(account.email || '');
     const display=[email && email[1].slice(0,2)+'***@'+email[2], '账户尾号 '+accountId.slice(-6),
         account.planType?.toUpperCase()].filter(Boolean).join(' · ');
-    return {accountId,userId,display};
+    return {accountId,userId,display,plan:account.planType?.toLowerCase() || ''};
 }
 
 function snapshot(reply,owner) {
@@ -96,7 +96,7 @@ async function read(vscode,version,signal,mode,interval,previous,onIdentity,star
         if(!index || !/^[a-z]:\\/i.test(index))throw new AccountError('无法识别 VS Code 的本地 Codex 数据目录。');
         const getOwner=async()=>identity(await rpc('account/read',{refreshToken:false}));
         const owner=await getOwner();
-        const same=other=>other && owner.accountId===other.accountId && owner.userId===other.userId;
+        const same=other=>other && owner.accountId===other.accountId && owner.userId===other.userId && owner.plan===other.plan;
         const changed=!same(previous) || previous.index!==index || previous.bin!==bin;
         if(changed)onIdentity();
         let quota=changed?null:previous.quota, failed=changed?false:previous.failed;

@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {randomBytes} = require('node:crypto');
 const windows = require('./windows');
+const history = require('./history');
 const id = 'codexAccountant.';
 const config = () => vscode.workspace.getConfiguration('codexAccountant');
 const compact = n => Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(n);
@@ -14,11 +15,17 @@ const label = m => m === 300 ? '5h' : '周';
 const wsl = () => vscode.env.remoteName==='wsl';
 const quotaSeconds = () => config().get('quotaRefreshSeconds',120);
 const restricted = () => !vscode.workspace.isTrusted;
+function workspaceUris(){
+    return [vscode.workspace.workspaceFile,...(vscode.workspace.workspaceFolders || []).map(f=>f.uri)].filter(Boolean);
+}
 function wslDistro() {
-    const uris=[vscode.workspace.workspaceFile, ...(vscode.workspace.workspaceFolders || []).map(f=>f.uri),
-        vscode.window.activeTextEditor?.document.uri];
-    const remote=uris.find(uri=>uri?.scheme==='vscode-remote' && /^wsl\+/i.test(uri.authority));
-    return /^wsl\+([a-z0-9][a-z0-9_. -]{0,127})$/i.exec(remote?.authority)?.[1];
+    const roots=workspaceUris();
+    const remote=roots.filter(uri=>uri.scheme==='vscode-remote');
+    if(!roots.length && vscode.window.activeTextEditor)remote.push(vscode.window.activeTextEditor.document.uri);
+    const name=/^wsl\+([a-z0-9][a-z0-9_. -]{0,127})$/i.exec(remote[0]?.authority)?.[1];
+    if(!name || remote.some(u=>u.scheme!=='vscode-remote' || u.authority.toLowerCase()!=='wsl+'+name.toLowerCase()))return;
+    if(roots.some(u=>u.scheme==='file'))return;
+    return name;
 }
 
 function folders() {
@@ -53,11 +60,11 @@ function activate(ctx) {
     bar.command = id+'open';
     const subscriptions = ctx.subscriptions;
     const file = name=>path.join(ctx.extensionPath,name);
-    let index = ctx.globalState.get('index') || null;
-    let selection=ctx.globalState.get('windowsSource','vscode');
+    let index = wsl()?null:ctx.globalState.get('index') || null;
+    let selection=wsl()?'wsl':ctx.globalState.get('windowsSource','vscode');
     const accountMode=()=>!wsl() && selection==='vscode';
     const automatic=()=>wsl() || accountMode();
-    let controller,account;
+    let controller,account,activeDistro;
     let project = ctx.workspaceState.get('project',false);
     let child, timer, quotaTimer, deadline, panel, state = {loading:true}, busy=false, disposed=false;
     let reads=0, rendered=0, queued=null;
@@ -74,15 +81,18 @@ function activate(ctx) {
             const scope=state.workspace?'工作区':wsl()?'WSL 当前账户':accountMode()?'VS Code 当前账户':'本机';
             const limits=state.windows.filter(w=>w.fresh);
             const quota=limits.map(w=>label(w.minutes)+' '+Number(w.remaining.toFixed(1))+'%'+
-                (mode==='quota' && w.left!=null?' ≈'+usd(w.left):'')).join(' · ');
+                (mode==='quota' && w.left!=null?' ≈'+usd(w.left)+(w.historyCount?'*':''):'')).join(' · ');
+            const references=state.windows.filter(w=>!w.fresh && w.label && w.capacity!=null);
             const cost=usd(d.usd);
-            const text=mode==='quota'?(quota || '额度待更新'):mode==='cost'?cost:
+            const text=mode==='quota'?(quota || references.map(w=>label(w.minutes)+' 历史总额≈'+usd(w.capacity)).join(' · ') || '额度待更新'):mode==='cost'?cost:
                 [compact(d.tokens)+' tok',cost,quota].filter(Boolean).join(' · ');
             bar.text='$(pulse) Codex '+text;
             bar.tooltip=[...(wsl()?['WSL · '+state.distro+' · '+state.account]:accountMode()?['VS Code · '+state.account]:[]),scope+'今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
                 '请求 '+d.count+' 次，已计价 '+d.priced+' 次',
                 ...limits.map(w=>label(w.minutes)+' 剩余 '+Number(w.remaining.toFixed(1))+'%  ·  '+
-                    (w.capacity==null?'等待有效用量':'API 剩余约 '+usd(w.left)+' / 总额约 '+usd(w.capacity))),
+                    (w.capacity==null?'等待有效用量':'API 剩余约 '+usd(w.left)+' / 总额约 '+usd(w.capacity))+
+                    (w.label?' · '+w.label+(w.historyCount?'（* 含 '+w.historyCount+' 个历史周期）':''):'')),
+                ...references.map(w=>label(w.minutes)+' 历史总额约 '+usd(w.capacity)+' · 等待更新'),
                 ...(state.updating?['正在查询 Codex 额度…']:state.quotaFailed?['在线查询失败，显示最近可用记录']:[]),
                 '点击查看用量面板'].join('\n');
         }
@@ -98,6 +108,7 @@ function activate(ctx) {
         busy=false;
         const old=child;
         child=undefined;
+        activeDistro=undefined;
         if(old)old.kill();
     }
     function fail(message) {
@@ -114,7 +125,10 @@ function activate(ctx) {
         if(process.platform!=='win32')return fail('此版本仅支持 Windows x64 本地扩展宿主。');
         if(restricted() && (wsl() || selection!=='desktop'))return fail('受限窗口已暂停读取账户和会话。请在受信任窗口中使用。');
         const distro=wsl()?wslDistro():null;
-        if(wsl() && !distro)return fail('无法识别 WSL 发行版，请在此窗口打开 WSL 文件夹。');
+        if(wsl() && !distro)return fail('无法确定唯一的 WSL 发行版，请在此窗口打开同一发行版的文件夹。');
+        if(!wsl() && workspaceUris().some(u=>/^wsl\+/i.test(u.authority) || /^wsl(?:\$|\.localhost)$/i.test(u.authority)))
+            return fail('请通过 Remote - WSL 打开此目录，已暂停 Windows 计量。');
+        if(child && activeDistro!==distro){stop();state={loading:true};draw();}
         const sourceIndex=!wsl() && selection==='direct'?index:null;
         if(!automatic() && selection!=='desktop' && !sourceIndex)return fail('请重新选择数据来源。');
         const local=(automatic() || sourceIndex) && project ? folders() : [];
@@ -129,14 +143,14 @@ function activate(ctx) {
                     ()=>{if(!current.signal.aborted){state={loading:true};draw();}});
                 if(current.signal.aborted)return;
                 account=next;
-                Object.assign(request,{index:next.index,accountId:next.accountId,userId:next.userId,quota:next.quota});
+                Object.assign(request,{index:next.index,accountId:next.accountId,userId:next.userId,plan:next.plan,quota:next.quota});
             } catch(e) {
                 if(current.signal.aborted)return;
                 return fail(e instanceof windows.AccountError?e.message:'无法查询 VS Code 账户，请确认官方 Codex 扩展可用并重试。');
             }
         }
         if(!child){
-            try { child=launchMeter(ctx,distro); }
+            try { child=launchMeter(ctx,distro);activeDistro=distro; }
             catch { return fail('无法启动计量程序，请检查扩展文件。'); }
             const proc=child;
             const lost=()=>{if(child===proc)fail(wsl()?'无法启动 WSL 计量，请检查发行版和 /usr/bin/python3。':'计量程序未能运行。请检查安装包并重试。');};
@@ -148,6 +162,12 @@ function activate(ctx) {
                 if(child!==proc || !busy)return;
                 try {
                     const result=JSON.parse(line);
+                    if(distro && wslDistro()!==distro)return reset();
+                    if(result.available && result.source!==(distro?'wsl':selection))
+                        return fail('计量来源已改变，请重新加载窗口。');
+                    if(distro)result.distro=distro;
+                    if(automatic() && result.available && !result.error)
+                        history.enrich(result,ctx.globalState,account,distro,()=>{if(!disposed && state===result)draw();});
                     if(wsl() && result.updating){state=result;draw();return;}
                     clearTimeout(deadline);
                     busy=false;

@@ -1,5 +1,6 @@
 """Read Codex usage in the current WSL distribution. Only summaries go to VS Code."""
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -12,6 +13,17 @@ from pathlib import Path
 DAY = 86400000
 ZONE = 8 * 3600000
 CACHE = {}
+
+
+def separate_home(home):
+    # Workspace paths may be on a Windows drive. Never import a mounted Windows ledger.
+    for root in (home, home / 'sessions', home / 'archived_sessions', home / 'auth.json'):
+        resolved = root.resolve()
+        parts = resolved.parts
+        if not root.is_absolute() or (len(parts) >= 3 and parts[1] == 'mnt'
+                                      and len(parts[2]) == 1 and parts[2].isalpha()):
+            return False
+    return True
 
 
 def identity(home):
@@ -29,7 +41,7 @@ def identity(home):
     display = (name[:2] + '***@' + domain + ' · ' if domain else '') + '账户尾号 ' + account[-6:]
     if profile.get('chatgpt_plan_type'):
         display += ' · ' + profile['chatgpt_plan_type'].upper()
-    return (account, user), display
+    return (account, user, (profile.get('chatgpt_plan_type') or '').lower()), display
 
 
 def cost(prices, model, tier, inp, cached, writes, out):
@@ -68,7 +80,7 @@ def parse_session(path, owner, prices):
                     ids = data.get('creator_account_id'), data.get('creator_user_id')
                     if not all(ids):
                         return [], {}, 0, 1
-                    if ids != owner:
+                    if ids != owner[:2]:
                         return [], {}, 0, 0
                     start_ordinal = int(data.get('subagent_history_start_ordinal') or 0)
                     cwd = os.path.normpath(data['cwd'])
@@ -83,13 +95,21 @@ def parse_session(path, owner, prices):
                 elif kind == 'event_msg' and data.get('type') == 'token_count' and cwd:
                     at = int(datetime.fromisoformat(event['timestamp'].replace('Z', '+00:00')).timestamp() * 1000)
                     rate = data.get('rate_limits') or {}
-                    if rate.get('limit_id') in (None, 'codex'):
+                    plan = (rate.get('plan_type') or '').lower()
+                    if rate.get('limit_id') in (None, 'codex') and (not plan or not owner[2] or plan == owner[2]):
                         for window in (rate.get('primary'), rate.get('secondary')):
-                            if not window or window.get('window_minutes') not in (300, 10080):
+                            if not window:
                                 continue
-                            minutes = window['window_minutes']
+                            minutes = window.get('window_minutes') or window.get('window_duration_mins')
+                            if minutes not in (300, 10080):
+                                continue
                             if window.get('resets_at') and window.get('used_percent') is not None:
-                                limits[minutes] = (at, int(window['resets_at']) * 1000, float(window['used_percent']))
+                                reset, used = int(window['resets_at']) * 1000, float(window['used_percent'])
+                                if not (reset - minutes*60000 <= at < reset and 0 <= used <= 100):
+                                    continue
+                                for key in ([minutes, (minutes, reset)] if plan and plan == owner[2] else [minutes]):
+                                    if key not in limits or at >= limits[key][0]:
+                                        limits[key] = (at, reset, used)
                     info = data.get('info') or {}
                     last = info.get('last_token_usage')
                     total = (info.get('total_token_usage') or {}).get('total_tokens')
@@ -203,7 +223,7 @@ def fetch_limits(home, owner):
         signal.alarm(20)
         try:
             rpc('initialize', dict(clientInfo=dict(name='codex_accountant', title='Codex Accountant',
-                                                   version='0.3.1'), capabilities={}), 1)
+                                                   version='0.4.0'), capabilities={}), 1)
             rpc('initialized', {})
             raw = rpc('account/rateLimits/read', {}, 2)
         finally:
@@ -256,7 +276,16 @@ def report(home, prices, folders, now, live=None, expected=None):
     if expected and owner != expected:
         return {'error': '账户已切换，请刷新以查看当前账户。'}
     today = (now + ZONE) // DAY * DAY - ZONE
-    calls, limits, gaps, unknown = records(home, owner, prices, today - 29 * DAY)
+    start = today - 29 * DAY
+    calls, samples, gaps, unknown = records(home, owner, prices, start)
+    limits = {m: s for m, s in samples.items() if isinstance(m, int) and s[0] <= now}
+    prior = []
+    cycles = [(m[0], s) for m, s in samples.items() if isinstance(m, tuple) and s[0] <= now
+              and s[1] - m[0]*60000 >= start and s[2] > 0]
+    for m, sample in sorted(cycles, key=lambda item: item[1][0], reverse=True)[:180]:
+        point = quota(calls, m, sample, sample[0])
+        if point['capacity']:
+            prior.append(point)
     # Account-wide quota always uses all projects, including when viewing one folder.
     online = set()
     for minutes, snapshot in (live or {}).items():
@@ -264,6 +293,11 @@ def report(home, prices, folders, now, live=None, expected=None):
             limits[minutes] = snapshot
             online.add(minutes)
     windows = [quota(calls, m, limits[m], now, m in online) for m in sorted(limits)]
+    grouped = {}
+    for call in calls:
+        if call['at'] <= now:
+            grouped.setdefault((call['at'] + ZONE) // DAY, []).append(call)
+    daily = [dict(day=day, **charges(group)) for day, group in grouped.items()]
     if folders:
         roots = {os.path.normpath(f) for f in folders}
         calls = [c for c in calls if c['cwd'] in roots]
@@ -274,7 +308,9 @@ def report(home, prices, folders, now, live=None, expected=None):
         day = datetime.fromtimestamp((start + ZONE)/1000, timezone.utc).strftime('%m-%d')
         days.append(dict(day=day, tokens=sum(c['tokens'] for c in calls if start <= c['at'] < start + DAY)))
     warning = '已排除 %d 个无法确认所属账户的会话。' % unknown if unknown else ''
-    return dict(available=True, source='direct', account=display, distro=os.getenv('WSL_DISTRO_NAME'),
+    scope = hashlib.sha256(json.dumps([str(home), owner]).encode()).hexdigest() if owner[2] else None
+    return dict(available=True, source='wsl', account=display,
+                historyScope=scope, prior=prior, daily=daily,
                 workspace=bool(folders), periods=periods, windows=windows, days=days, at=now,
                 last=calls[0]['at'] if calls else None, warning=warning, gaps=gaps)
 
@@ -286,6 +322,9 @@ def main():
     for line in sys.stdin.buffer:
         try:
             request = json.loads(line)
+            if not separate_home(home):
+                print(json.dumps({'error': 'WSL 计量需要独立的 Linux Codex 数据目录，请勿指向 Windows 挂载盘。'}), flush=True)
+                continue
             now = int(time.time() * 1000)
             try:
                 owner = identity(home)[0]

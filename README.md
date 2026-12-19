@@ -16,9 +16,11 @@
 
 ## VS Code 预览版
 
-[下载 VS Code 扩展 0.3.1](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.3.1) · [使用与构建说明](vscode/README.md)
+[下载 VS Code 扩展 0.4.0](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.4.0) · [使用与构建说明](vscode/README.md)
 
-在 Windows x64 上安装后，点击状态栏查看 Token、费用、5h 与每周额度的等效总额、已用和剩余金额。Windows 窗口默认通过官方 Codex 扩展识别账户。0.3.1 支持用户在 `chatgpt.cliExecutable` 中指定的本地 Codex 程序，按账户、用户和 VS Code 会话来源统计。桌面账本和本机目录可手动选择。Remote - WSL 窗口统计当前发行版内的 Codex 账户。两种账户模式在受限窗口暂停，默认每 2 分钟通过 Codex 在线查询额度。将 `codexAccountant.quotaRefreshSeconds` 设为 `0` 可关闭自动查询。
+在 Windows x64 上安装后，点击状态栏查看 Token、费用、5h 与每周额度的 API 等值估算。0.4.0 新增近 30 天本地计量历史。当期样本不足时，插件会参考过往周期估算总额。离线时可查看上次记录，周期结束后隐藏旧余额。
+
+Windows 本地与各 Remote - WSL 发行版分别统计当前账户，独立保存用量和估值样本，无需运行桌面监控。Windows 支持官方扩展内置的 Codex 和用户通过 `chatgpt.cliExecutable` 指定的本地程序。桌面账本和本机目录仍可手动选择。两种账户模式在受限窗口暂停，默认每 2 分钟在线查询额度。将 `codexAccountant.quotaRefreshSeconds` 设为 `0` 可关闭自动查询。
 
 ## 快速开始
 

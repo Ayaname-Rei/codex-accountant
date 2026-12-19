@@ -30,16 +30,23 @@ namespace CodexUsageMonitor
             var meta=Ledger.Json.Serialize(new {type="session_meta",payload=new {id,originator="VS Code",
                 source="vscode",creator_account_id=account,creator_user_id=user}});
             File.WriteAllLines(file,new[]{meta,call,limits});
-            var reader=new EditorBridge(data,root,account,user);
+            var reader=new EditorBridge(null,root,account,user,"plus");
             var report=Snapshot(reader,now,project);
             Assert((string)report["source"]=="vscode" && (int)Part(report,"periods",2)["tokens"]==13000,"editor account");
             Assert((int)Part(report,"windows")["remaining"]==75,"editor quota");
+            Assert(Convert.ToDecimal(Part(report,"prior")["spent"])==.0268m,"quota backfill without desktop");
+            Assert((int)Part(report,"daily")["tokens"]==13000,"daily ledger without desktop");
+            Assert(((object[])Snapshot(new EditorBridge(data,root,account,user,"pro"),now)["prior"]).Length==0,"plan isolation");
             var online=new Record{{"at",now.AddSeconds(3).ToUnixTimeMilliseconds()},
                 {"primary",new Record{{"windowDurationMins",300},{"usedPercent",50},{"resetsAt",now.AddHours(4).ToUnixTimeSeconds()}}},
                 {"secondary",new Record{{"windowDurationMins",10080},{"usedPercent",0},{"resetsAt",0}}}};
             var refreshed=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(reader.Read(new[]{@"D:\other"},now.AddSeconds(3),online)));
             Assert((int)Part(refreshed,"periods",2)["count"]==0 && (bool)Part(refreshed,"windows")["online"]
                 && Convert.ToDecimal(Part(refreshed,"windows")["left"])==.0268m && (bool)Part(refreshed,"windows",1)["fresh"],"online / project");
+            online.Remove("secondary");
+            var partial=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(reader.Read(new string[0],now.AddSeconds(3),online)));
+            Assert((int)Part(partial,"windows",1)["remaining"]==90 && !(bool)Part(partial,"windows",1)["online"],"retain missing window");
+            Assert(((object[])Snapshot(reader,now)["prior"]).Length==2,"repeat reads do not multiply samples");
             foreach(var other in new[]{new EditorBridge(data,root,account,"other"),new EditorBridge(data,root,"other",user)})
             {
                 var empty=Snapshot(other,now);
@@ -74,7 +81,7 @@ namespace CodexUsageMonitor
             var call=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-10).ToString("o"),type="token_usage_record",
                 payload=new {thread_id=id,response_id="resp-id",usage}});
             var limits=Ledger.Json.Serialize(new {timestamp=now.ToString("o"),type="event_msg",payload=new {type="token_count",rate_limits=new {
-                limit_id="codex",primary=new {used_percent=25,window_minutes=300,resets_at=now.AddHours(4).ToUnixTimeSeconds()},
+                limit_id="codex",plan_type="plus",primary=new {used_percent=25,window_minutes=300,resets_at=now.AddHours(4).ToUnixTimeSeconds()},
                 secondary=new {used_percent=10,window_minutes=10080,resets_at=now.AddDays(3).ToUnixTimeSeconds()}}}});
             File.WriteAllLines(file,new[]{call,call,"{\"type\":\"message\",\"text\":\"PRIVATE\"}",limits});
             var reader=new EditorBridge(data,root);

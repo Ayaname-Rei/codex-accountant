@@ -11,6 +11,8 @@ try {
     if ($LASTEXITCODE) {throw 'Extension tests failed'}
     & node vscode/test_windows.js
     if ($LASTEXITCODE) {throw 'Windows account tests failed'}
+    & node vscode/test_history.js
+    if ($LASTEXITCODE) {throw 'Quota history tests failed'}
     & python -I -B -S vscode/test_wsl.py
     if ($LASTEXITCODE) {throw 'WSL metering tests failed'}
     $null=New-Item -ItemType Directory -Force -Path dist
@@ -19,6 +21,7 @@ try {
         'package.json'='vscode/package.json'
         'extension.js'='vscode/extension.js'
         'windows.js'='vscode/windows.js'
+        'history.js'='vscode/history.js'
         'wsl_meter.py'='vscode/wsl_meter.py'
         'panel.html'='vscode/panel.html'
         'README.md'='vscode/README.md'

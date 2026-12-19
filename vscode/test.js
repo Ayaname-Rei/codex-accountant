@@ -85,12 +85,21 @@ const editor={...data,source:'vscode',account:'te***@example.org · 账户尾号
 listener({data:editor});
 assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
 assert.ok(controls.range.textContent.includes('VS Code'));
+const sample={...data.windows[0],label:'历史估算',historyCount:2,historyAt:Date.now()};
+const past={...data.windows[1],expired:true,label:'上次记录 · 历史估算',left:null};
+listener({data:{...editor,windows:[sample,past],ledger:[{day:20000,tokens:900,count:2,priced:2,usd:8}]}});
+assert.ok(JSON.stringify(controls.limits).includes('2 个历史周期'));
+assert.ok(JSON.stringify(controls.limits).includes('周期已结束'));
+assert.ok(JSON.stringify(controls.limits).includes('历史总额约 $999.00'));
+assert.ok(!JSON.stringify(controls.limits).includes('33%'));
+assert.ok(!controls.history.hidden && JSON.stringify(controls.ledger).includes('$8.00'));
 assert.ok(controls.poll.textContent.includes('2 分钟'));
 listener({data});
 assert.ok(!controls.meta.textContent.includes('example.org'));
+assert.ok(controls.history.hidden && !JSON.stringify(controls.ledger).includes('$8.00'));
 assert.ok(!controls.notes.textContent?.includes('VS Code'));
 mock.env.remoteName='wsl';
-const linux={...data,source:'direct',wsl:true,distro:'Demo',account:'test',quotaSeconds:120};
+const linux={...data,source:'wsl',wsl:true,distro:'Demo',account:'test',quotaSeconds:120};
 listener({data:linux});
 assert.ok(controls.poll.textContent.includes('2 分钟'));
 for(const amount of ['$10.00','$4.00','$6.00'])assert.ok(JSON.stringify(controls.limits).includes(amount));
@@ -98,7 +107,7 @@ const uri={scheme:'vscode-remote',authority:'wsl+Demo',path:'/home/demo/project 
 for(const [trusted,authority,enabled] of [[true,'wsl+Demo',true],[false,'wsl+Demo',false],[true,'wsl+bad/name',false]]){
     mock.workspace.isTrusted=trusted;
     mock.workspace.workspaceFolders=[{uri:{...uri,authority}}];
-    const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){}});
+    const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){this.killed=true;}});
     let launch;
     const reader={...fs,readFileSync:(name,encoding)=>fs.readFileSync(path.basename(name)==='prices.json'
         ?path.join(__dirname,'..','packaging','prices.json'):name,encoding)};
@@ -109,7 +118,7 @@ for(const [trusted,authority,enabled] of [[true,'wsl+Demo',true],[false,'wsl+Dem
     const rules=[];
     try{
         const api=isolated.module.exports.activate({extensionPath:__dirname,subscriptions:rules,
-            globalState:{get:()=>'D:\\Example'},workspaceState:{get:()=>true}});
+            globalState:{get:()=>{throw Error('unexpected Windows state access');}},workspaceState:{get:()=>true}});
         assert.ok(api.health().wsl && api.health().restricted===!trusted && bar.text.includes('WSL'));
         if(!enabled){
             commands.get('codexAccountant.refresh')();
@@ -129,6 +138,20 @@ for(const [trusted,authority,enabled] of [[true,'wsl+Demo',true],[false,'wsl+Dem
         assert.ok(api.health().available && bar.text.includes('≈$6.00'));
         commands.get('codexAccountant.refresh')();
         assert.equal(JSON.parse(child.stdin.read().toString()).forceQuota,true);
+        child.stdout.write(JSON.stringify(editor)+'\n');
+        assert.ok(child.killed && !api.health().available && !bar.tooltip.includes('example.org'));
     }finally{for(const sub of rules)sub?.dispose?.();}
 }
 console.log('PASS WSL: native paths, trusted distribution, bundled meter, quota refresh and restricted mode');
+for(const [remoteName,uris] of [['wsl',[uri,{...uri,authority:'wsl+Other'}]],
+    [undefined,[uri]],[undefined,[{scheme:'file',authority:'wsl.localhost'}]]]){
+    mock.env.remoteName=remoteName;
+    mock.workspace.workspaceFolders=uris.map(uri=>({uri}));
+    const rules=[];
+    try{
+        const api=context.module.exports.activate({extensionPath:__dirname,subscriptions:rules,
+            globalState:{get:(key,d)=>d},workspaceState:{get:()=>false}});
+        assert.ok(!api.health().available && bar.tooltip.includes('WSL'));
+    }finally{for(const sub of rules)sub?.dispose?.();}
+}
+console.log('PASS mixed WSL and Windows paths never fall back to another reader');

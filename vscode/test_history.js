@@ -1,0 +1,96 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {calculate,keyFor,enrich}=require('./history');
+const now=1797300000000, hour=3600000, day=hour*24;
+const owner={accountId:'secret-account',userId:'secret-user',plan:'plus',bin:'secret-program',index:'secret-dir'};
+const key=keyFor(owner);
+for(const field of Object.keys(owner))assert.notEqual(key,keyFor({...owner,[field]:'other'}));
+assert.equal(keyFor({...owner,plan:''}),null);
+const scope='a'.repeat(64);
+assert.notEqual(keyFor(null,'Demo',scope),key);
+assert.notEqual(keyFor(null,'Demo',scope),keyFor(null,'Other',scope));
+assert.notEqual(keyFor(null,'Demo',scope),keyFor(null,'Demo','b'.repeat(64)));
+assert.equal(keyFor(null,'Demo',null),null);
+
+const row={minutes:300,at:now,reset:now+3*hour,remaining:75,priced:0,spent:null,missing:0,fresh:true};
+const earlier=(days,cost)=>({...row,at:now-days*day,reset:row.reset-days*day,spent:cost,priced:2});
+const weekly={...earlier(8,100),minutes:10080};
+const prior=[earlier(1,10),earlier(2,9),earlier(3,5000),earlier(1,10),weekly];
+const daily=[{day:Math.floor((now+28800000)/day),count:3,priced:2,tokens:200,usd:10,title:'secret-title'}];
+const source={windows:[row,{...row,minutes:10080,remaining:90}],prior,daily};
+const initial=calculate(source,undefined,now);
+const [short,week]=initial.windows;
+assert.equal(short.capacity,40);
+assert.equal(short.left,30);
+assert.equal(short.historyCount,3);
+assert.equal(short.method,'历史估算');
+assert.equal(week.capacity,400);
+assert.equal(week.left,360);
+assert.equal(initial.book.cycles.length,4);
+const drift=calculate({windows:[],prior:[{...weekly,reset:weekly.reset+3000,at:weekly.at+1000},
+    {...earlier(1,10),reset:earlier(1,10).reset-1000}]},initial.book,now);
+assert.equal(drift.book.cycles.length,4);
+assert.equal(drift.book.cycles.find(s=>s.minutes===10080).at,weekly.at+1000);
+assert.equal(initial.book.days.length,1);
+assert.equal(calculate({windows:[row]},undefined,now).windows[0].capacity,null);
+assert.equal(calculate({windows:[{...row,remaining:100,reset:0}]},initial.book,now).windows[0].left,40);
+assert.equal(calculate({windows:[{...row,remaining:0}]},initial.book,now).windows[0].left,0);
+const first=calculate({windows:[{...row,remaining:95,spent:3,priced:1}]},initial.book,now);
+assert.equal(first.windows[0].capacity,50);
+assert.equal(first.windows[0].method,'综合估算');
+const full={...row,spent:15,priced:4,at:now+1000};
+const next=calculate({windows:[full]},first.book,now+1000);
+assert.equal(next.windows[0].capacity,60);
+assert.equal(next.windows[0].left,45);
+assert.equal(next.windows[0].method,'当期估算');
+assert.equal(next.book.cycles.length,5);
+assert.equal(calculate({windows:[{...full,missing:4}]},first.book,now+1000).windows[0].capacity,50);
+// A fresh process with zero session rows must not turn its own extrapolated value into a sample.
+const empty={windows:[]};
+const offline=calculate(empty,JSON.parse(JSON.stringify(next.book)),now+hour);
+assert.equal(offline.windows[0].left,45);
+assert.ok(!offline.windows[0].fresh && offline.windows[0].fromCache);
+assert.deepEqual(offline.book,next.book);
+const expired=calculate(empty,offline.book,row.reset);
+assert.ok(expired.windows[0].expired && expired.windows[0].capacity>0);
+assert.equal(expired.windows[0].left,null);
+assert.equal(expired.windows[0].spent,null);
+assert.equal(calculate(empty,expired.book,now+31*day).windows.length,0);
+assert.equal(calculate(empty,expired.book,now+31*day).book.days.length,0);
+for(const invalid of [{at:now+1},{remaining:-1},{reset:now-1},{minutes:123},{reset:now+day}]){
+    assert.equal(calculate({windows:[{...row,...invalid}]},undefined,now).windows.length,0);
+}
+const state=new Map();
+const store={get:k=>state.get(k),async update(k,v){state.set(k,JSON.parse(JSON.stringify(v)));}};
+const realNow=Date.now();
+Date.now=()=>now;
+try{
+    const input=structuredClone(source);
+    enrich(input,store,owner);
+    assert.ok(!('prior' in input) && !('daily' in input));
+    assert.ok(!JSON.stringify([...state]).includes('secret'));
+    const other={windows:[]};
+    enrich(other,store,{...owner,userId:'other'});
+    assert.equal(other.windows.length,0);
+    const linux={...structuredClone(source),historyScope:scope};
+    enrich(linux,store,null,'Demo');
+    assert.ok(!('historyScope' in linux));
+    assert.equal(linux.windows[0].capacity,40);
+    assert.equal(state.size,3);
+    const distroA={windows:[{...row,spent:25,priced:1}],historyScope:scope,
+        daily:[{...daily[0],tokens:9999}]};
+    enrich(distroA,store,null,'Ubuntu');
+    const restart={get:k=>JSON.parse(JSON.stringify(state.get(k) || null)),async update(){}};
+    const win={windows:[]}, wslA={windows:[],historyScope:scope}, wslB={windows:[],historyScope:scope};
+    enrich(win,restart,owner);
+    enrich(wslA,restart,null,'Ubuntu');
+    enrich(wslB,restart,null,'Debian');
+    assert.equal(win.windows[0].capacity,40);
+    assert.equal(win.ledger[0].tokens,200);
+    assert.equal(wslA.windows[0].capacity,100);
+    assert.equal(wslA.ledger[0].tokens,9999);
+    assert.equal(wslA.windows.length,1);
+    assert.equal(wslB.windows.length+wslB.ledger.length,0);
+    console.log('PASS restart with separate Windows, Ubuntu and Debian ledgers and quotas');
+}finally{Date.now=()=>realNow;}
+console.log('PASS independent history: backfill, median, recalibration, reset, persistence, offline, redaction and scope isolation');
