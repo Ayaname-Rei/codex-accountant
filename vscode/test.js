@@ -27,7 +27,7 @@ assert.equal(request,'ready');
 const today={tokens:2300,input:2000,cached:1600,output:300,priced:1,count:2,usd:.03,
     calls:[{model:'<img>',speed:null,first:null}],models:[{name:'test',tokens:2300,count:2,usd:.03}]};
 const data={source:'desktop',periods:[today,{...today,count:12},today],available:true,at:Date.now(),
-    days:Array.from({length:7},()=>({tokens:1,day:'12-12'})),windows:[{minutes:300,remaining:60,fresh:true,capacity:10,left:6,priced:1,missing:1},
+    days:Array.from({length:7},()=>({tokens:1,day:'12-12'})),windows:[{minutes:300,remaining:60,at:Date.now(),reset:Date.now()+3600000,fresh:true,capacity:10,left:6,spent:4,priced:1,missing:1},
         {minutes:10080,remaining:33,fresh:false,capacity:999,left:333}]};
 listener({data});
 assert.equal(controls.summary.children.length,4);
@@ -85,10 +85,14 @@ const editor={...data,source:'vscode',account:'te***@example.org · 账户尾号
 listener({data:editor});
 assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
 assert.ok(controls.range.textContent.includes('VS Code'));
-const sample={...data.windows[0],label:'历史估算',historyCount:2,historyAt:Date.now()};
+const sample={...data.windows[0],label:'历史估算',confidence:'低',spent:null,historyCount:2,historyAt:Date.now()};
 const past={...data.windows[1],expired:true,label:'上次记录 · 历史估算',left:null};
 listener({data:{...editor,windows:[sample,past],ledger:[{day:20000,tokens:900,count:2,priced:2,usd:8}]}});
 assert.ok(JSON.stringify(controls.limits).includes('2 个历史周期'));
+assert.ok(JSON.stringify(controls.limits).includes('本期已计价'));
+assert.ok(JSON.stringify(controls.limits).includes('可信度低'));
+assert.ok(JSON.stringify(controls.limits).includes('50.0%'));
+assert.ok(!JSON.stringify(controls.limits).includes('$4.00'));
 assert.ok(JSON.stringify(controls.limits).includes('周期已结束'));
 assert.ok(JSON.stringify(controls.limits).includes('历史总额约 $999.00'));
 assert.ok(!JSON.stringify(controls.limits).includes('33%'));

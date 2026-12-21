@@ -30,7 +30,7 @@ namespace CodexUsageMonitor
     {
         readonly string data,root,account,user,plan;
         readonly Dictionary<MeterFile,Dictionary<string,QuotaSample>> snapshots=new Dictionary<MeterFile,Dictionary<string,QuotaSample>>();
-        readonly Dictionary<string,Tuple<string,bool?>> ownership=new Dictionary<string,Tuple<string,bool?>>();
+        readonly Dictionary<string,Tuple<string,bool?,bool>> ownership=new Dictionary<string,Tuple<string,bool?,bool>>();
         readonly string catalog=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"prices.json");
         readonly Dictionary<string,MeterFile> live=new Dictionary<string,MeterFile>();
         Dictionary<string,MeterFile> cache=new Dictionary<string,MeterFile>();
@@ -123,8 +123,9 @@ namespace CodexUsageMonitor
             }
         }
         // Only inspect the first record. No inference from filenames, cwd, email or conversation text.
-        bool? Owned(string path,string id)
+        bool? Owned(string path,string id,out bool fork)
         {
+            fork=false;
             try
             {
                 using(var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
@@ -141,6 +142,7 @@ namespace CodexUsageMonitor
                     var header=Ledger.Json.DeserializeObject(line.ToString()) as Record;
                     var meta=Ledger.Get(header,"payload") as Record;
                     if(Ledger.Text(header,"type")!="session_meta" || Ledger.Text(meta,"id")!=id)return null;
+                    fork=Ledger.Text(meta,"forked_from_id")!=null || Ledger.Text(meta,"parent_thread_id")!=null;
                     var client=Ledger.Text(meta,"originator");
                     if(client!="VS Code" && client!="codex_vscode" && client!="codex_vscode_copilot" &&
                         !(string.IsNullOrEmpty(client) && Ledger.Text(meta,"source")=="vscode"))return false;
@@ -171,13 +173,15 @@ namespace CodexUsageMonitor
                     seen.Add(path);
                     var f=new FileInfo(path);
                     string prefix=f.CreationTimeUtc.Ticks+".",stamp=prefix+Stamp(path);
+                    bool fork=false;
                     if(account!=null)
                     {
-                        Tuple<string,bool?> match;
+                        Tuple<string,bool?,bool> match;
                         if(!ownership.TryGetValue(path,out match) || match.Item1!=stamp)
-                            ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id));
+                            ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id,out fork),fork);
                         if(!match.Item2.HasValue)unknown++;
                         if(match.Item2!=true){live.Remove(path);continue;}
+                        fork=match.Item3;
                     }
                     MeterFile file;
                     if(!live.TryGetValue(path,out file) || file.Stamp!=stamp)
@@ -185,7 +189,7 @@ namespace CodexUsageMonitor
                         if(file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(prefix,StringComparison.Ordinal))
                         {
                             var cycles=account==null?null:new Dictionary<string,QuotaSample>();
-                            file=new MeterFile{OnLimits=(at,limits)=>Limits(at,limits,cycles)};
+                            file=new MeterFile{RequireOwnedResponse=fork,OnLimits=(at,limits)=>Limits(at,limits,cycles)};
                             if(cycles!=null)snapshots[file]=cycles;
                         }
                         file.Append(path,t,f.Length,null);
@@ -281,7 +285,8 @@ namespace CodexUsageMonitor
                 List<UsageAttempt> list;
                 if(!parsed.TryGetValue(file,out list))
                 {
-                    list=file.Data.Select(d=>new UsageAttempt{Post=d}).Where(r=>r.Thread!=null).ToList();
+                    list=file.Data.Where(d=>!file.RequireOwnedResponse || Ledger.Number(d,"snapshot")==0)
+                        .Select(d=>new UsageAttempt{Post=d}).Where(r=>r.Thread!=null).ToList();
                     foreach(var row in list)row.Price=prices.Cost(row);
                 }
                 next[file]=list;
@@ -295,7 +300,22 @@ namespace CodexUsageMonitor
             }
             parsed=next;
             foreach(var key in snapshots.Keys.Where(k=>!next.ContainsKey(k)).ToList())snapshots.Remove(key);
-            foreach(var book in books.Values)book.Rows=HistorySync.Normalize(book.Rows);
+            // A delayed token_count can be minutes away from the matching response.
+            // Retain legacy turns with no explicit records when formats change mid-thread.
+            var responses=new HashSet<string>();
+            foreach(var book in books.Values)
+            {
+                if(account!=null)
+                {
+                    var turns=new HashSet<string>(book.Rows.Where(r=>Ledger.Number(r.Post,"snapshot")==0 && r.Response!=null)
+                        .Select(r=>r.Turn));
+                    if(turns.Count>0)
+                        book.Rows=book.Rows.Where(r=>Ledger.Number(r.Post,"snapshot")==0
+                            ? r.Response!=null && responses.Add(r.Response)
+                            : r.Turn!=null && !turns.Contains(null) && !turns.Contains(r.Turn)).ToList();
+                }
+                book.Rows=HistorySync.Normalize(book.Rows);
+            }
             var hooks=new List<UsageAttempt>();
             string dbPath=root==null?Path.Combine(data,"usage.sqlite"):null;
             if(root==null && File.Exists(dbPath))
@@ -357,7 +377,7 @@ namespace CodexUsageMonitor
                     sample.At,(decimal)w.Used,(decimal)w.Left,false,null):new QuotaValue();
                 windows.Add(new {minutes=w.Minutes,remaining=w.Left,reset=w.Reset*1000,at=sample.At.ToUnixTimeMilliseconds(),
                     online,fresh,capacity=value.Capacity,left=value.Remaining,priced=value.Count,missing=value.Missing,
-                    spent=value.Capacity.HasValue?(decimal?)value.Cost:null});
+                    spent=value.Count>0?(decimal?)value.Cost:null});
             }
             var daily=selected.GroupBy(r=>r.Time.ToOffset(zone).Date).ToDictionary(g=>g.Key,g=>g.Sum(r=>r.Total??0));
             var totals=account==null?null:all.Where(r=>!r.Uncertain).GroupBy(r=>r.Time.ToOffset(zone).Date)

@@ -85,26 +85,29 @@ function quota(w){
  box.append(row(el('h2',name+'额度'),el('strong',w.fresh?'剩余 '+pct+'%':w.expired?'周期已结束':data.account?'上次剩余 '+pct+'%':'快照过期','quota')));
  if(w.label){
   const count=w.historyCount?' · '+w.historyCount+' 个历史周期 · 最近 '+date(w.historyAt):'';
-  box.append(el('p',w.label+count,'detail '+(w.fresh && w.capacity!=null?'accent':'warn')));
+  const quality=w.confidence && w.capacity!=null?' · 估算可信度'+w.confidence:'';
+  box.append(el('p',w.label+quality+count,'detail '+(w.fresh && w.capacity!=null?'accent':'warn')));
  }
  if(w.fresh){
   const p=el('progress');p.max=100;p.value=pct;p.setAttribute('aria-label',name+'剩余额度');
   if(pct<=15)p.className='low';box.append(p);
   const money=el('div',null,'dollars');
-  const spent=w.spent??(w.capacity==null || w.left==null?null:Math.max(0,w.capacity-w.left));
-  for(const [name,value] of [['等效总额',w.capacity],['已用约',spent],['剩余约',w.left]]){
+  for(const [name,value] of [['等效总额约',w.capacity],['本期已计价',w.spent],['剩余约',w.left]]){
    const cell=el('div');
    cell.append(el('small',name),el('strong',usd(value)));
    money.append(cell);
   }
   box.append(money);
   const used=Number((100-pct).toFixed(1));
-  box.append(row(el('span','已用 '+used+'% · 已计价 '+w.priced+'/'+(w.priced+w.missing)+' 次','muted'),
+  const coverage=w.priced+w.missing>0?'（'+(100*w.priced/(w.priced+w.missing)).toFixed(1)+'%）':'';
+  box.append(row(el('span','已用 '+used+'% · 已计价 '+w.priced+'/'+(w.priced+w.missing)+' 次'+coverage,'muted'),
                  el('span',w.reset?date(w.reset)+' 重置':'等待首次使用','muted')));
-  const hint=w.capacity==null?(pct===100?'等待首次可见消耗后估算总额':'缺少同期已计价费用'):
-      w.partial?'部分请求缺价，估值可能偏低':w.historyCount?'金额按估算总额和当前额度比例折算':
-      used<5?'刚开始使用，百分比取整对估算影响较大':'';
-  if(hint)box.append(el('p',hint,'detail warn'));
+  const hints=[];
+  if(w.capacity==null)hints.push(pct===100?'等待额度百分比变化':'缺少同期已计价费用');
+  else if(w.historyCount)hints.push('总额和剩余参考历史周期，本期费用仅统计本地记录');
+  else if(used<5)hints.push('消耗较少，百分比取整对估算影响较大');
+  if(w.partial || w.missing)hints.push('部分请求缺价，估值可能偏低');
+  if(hints.length)box.append(el('p',hints.join('。'),'detail warn'));
  }else if(w.label && w.capacity!=null){
   box.append(el('p','历史总额约 '+usd(w.capacity)+(w.left==null?'':' · 当时剩余约 '+usd(w.left)),'detail'));
   box.append(el('p','仅供参考，刷新后查看当前余额。','detail muted'));

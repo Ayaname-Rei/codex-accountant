@@ -63,6 +63,62 @@ namespace CodexUsageMonitor
             var first=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(noIndex.Read(new string[0],now.AddSeconds(3),online)));
             Assert((bool)first["available"] && (bool)Part(first,"windows")["online"] && (int)Part(first,"periods")["count"]==0,"first run");
             Console.WriteLine("PASS Windows VS Code owner, user, origin, quota, workspace and missing index");
+            const string turn="turn-regression";
+            var usage=new {input_tokens=12000,cached_input_tokens=4000,output_tokens=1000};
+            var rateLimits=new {limit_id="codex",plan_type="plus",
+                primary=new {used_percent=25,window_minutes=300,resets_at=now.AddHours(4).ToUnixTimeSeconds()},
+                secondary=new {used_percent=10,window_minutes=10080,resets_at=now.AddDays(3).ToUnixTimeSeconds()}};
+            var prioritySettings=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-70).ToString("o"),type="event_msg",
+                payload=new {type="thread_settings_applied",model="gpt-6.3-astra",
+                    thread_settings=new {model="gpt-6.3-astra",service_tier="priority"}}});
+            var priorityRecord=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-65).ToString("o"),type="token_usage_record",
+                payload=new {thread_id=id,turn_id=turn,response_id="resp-fast-a",model="gpt-6.3-astra",usage}});
+            var prioritySnapshot=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-14).ToString("o"),type="event_msg",
+                payload=new {type="token_count",thread_id=id,turn_id=turn,
+                    info=new {thread_id=id,turn_id=turn,last_token_usage=usage},rate_limits=rateLimits}});
+            File.WriteAllLines(file,new[]{meta,prioritySettings,priorityRecord,prioritySnapshot});
+            var priorityReport=Snapshot(new EditorBridge(null,root,account,user,"plus"),now,project);
+            var priority=Part(priorityReport,"periods",2);
+            Assert(Convert.ToDecimal(Part(priorityReport,"windows",1)["spent"])==.2112m,"weekly cost after 51s delay");
+            Assert((int)priority["tokens"]==13000 && (int)priority["count"]==1
+                && Convert.ToDecimal(priority["usd"])==.2112m,"priority snapshot dedup");
+            var secondPriority=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-60).ToString("o"),type="token_usage_record",
+                payload=new {thread_id=id,turn_id=turn,response_id="resp-fast-b",model="gpt-6.3-astra",usage}});
+            var secondSnapshot=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-9).ToString("o"),type="event_msg",
+                payload=new {type="token_count",thread_id=id,turn_id=turn,
+                    info=new {thread_id=id,turn_id=turn,last_token_usage=usage},rate_limits=rateLimits}});
+            File.WriteAllLines(file,new[]{meta,prioritySettings,priorityRecord,secondPriority,secondSnapshot});
+            var doubled=Part(Snapshot(new EditorBridge(null,root,account,user,"plus"),now,project),"periods",2);
+            Assert((int)doubled["tokens"]==26000 && (int)doubled["count"]==2
+                && Convert.ToDecimal(doubled["usd"])==.4224m,"different response ids");
+            var fork=meta.Replace("\"originator\":","\"forked_from_id\":\"parent\",\"originator\":");
+            File.WriteAllLines(file,new[]{fork,prioritySettings,priorityRecord.Replace(id,"parent"),prioritySnapshot});
+            var child=new EditorBridge(null,root,account,user,"plus");
+            var inherited=Snapshot(child,now);
+            Assert((int)Part(inherited,"periods",2)["count"]==0 && ((object[])inherited["windows"]).Length==0,"no fork replay");
+            File.AppendAllLines(file,new[]{priorityRecord,prioritySnapshot});
+            var owned=Snapshot(child,now);
+            Assert((int)Part(owned,"periods",2)["count"]==1 && ((object[])owned["windows"]).Length==2,"incremental fork");
+            var legacySnapshot=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-5).ToString("o"),type="event_msg",
+                payload=new {type="token_count",info=new {last_token_usage=usage},rate_limits=rateLimits}});
+            File.WriteAllLines(file,new[]{meta,legacySnapshot});
+            var legacyOnly=Part(Snapshot(new EditorBridge(null,root,account,user,"plus"),now,project),"periods",2);
+            Assert((int)legacyOnly["tokens"]==13000 && (int)legacyOnly["count"]==1
+                && Convert.ToDecimal(legacyOnly["usd"])==.0268m,"snapshot only legacy");
+            File.WriteAllLines(file,new[]{meta,prioritySettings,priorityRecord,prioritySnapshot.Replace(turn,"other-turn")});
+            var mixed=Part(Snapshot(new EditorBridge(null,root,account,user,"plus"),now),"periods",2);
+            Assert((int)mixed["count"]==2,"legacy and explicit turns");
+            var legacySettings=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-55).ToString("o"),type="event_msg",
+                payload=new {type="thread_settings_applied",model="gpt-6.3-astra",
+                    settings=new {model="gpt-6.3-astra",service_tier="standard"}}});
+            var legacyRecord=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-50).ToString("o"),type="token_usage_record",
+                payload=new {thread_id=id,turn_id="turn-standard",response_id="resp-std-a",model="gpt-6.3-astra",usage}});
+            File.WriteAllLines(file,new[]{meta,prioritySettings,legacySettings,legacyRecord,limits});
+            var legacy=Part(Snapshot(new EditorBridge(null,root,account,user,"plus"),now,project),"periods",2);
+            var legacyUsd=Convert.ToDecimal(legacy["usd"]);
+            Assert((int)legacy["tokens"]==13000 && (int)legacy["count"]==1
+                && legacyUsd==.1056m,"legacy settings standard");
+            Console.WriteLine("PASS priority pricing, snapshot dedup, legacy snapshot and settings tier");
         }
         static void Main()
         {

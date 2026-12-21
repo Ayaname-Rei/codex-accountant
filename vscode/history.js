@@ -13,7 +13,7 @@ function keyFor(account,distro,scope){
         if(!account?.plan || !account.accountId || !account.userId)return null;
         parts=['windows',account.index,account.bin,account.accountId,account.userId,account.plan];
     }
-    return 'meter.v1.'+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    return 'meter.v2.'+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 // Only persist numeric totals. In particular, never serialize an RPC response or a session.
@@ -23,36 +23,49 @@ function point(row,now){
     if(!durations.includes(minutes) || !Number.isSafeInteger(at) || at>now || at<now-AGE ||
         !Number.isFinite(remaining) || remaining<0 || remaining>100 || !Number.isSafeInteger(reset) ||
         !(reset===0 && remaining===100 || reset>at && reset-at<=minutes*60000))return;
-    const valid=Number.isFinite(spent) && spent>0 && remaining<100 && Number.isSafeInteger(priced) && priced>0;
+    const valid=Number.isFinite(spent) && spent>0 && Number.isSafeInteger(priced) && priced>0;
     return {minutes,reset,at,remaining,spent:valid?spent:null,priced:valid?priced:0,
         missing:Number.isSafeInteger(missing) && missing>0?missing:0};
 }
 const capacity=s=>s.spent*100/(100-s.remaining);
 // Reset timestamps reconstructed from a countdown can shift by a few seconds between reads.
 const sameCycle=(a,b)=>a.minutes===b.minutes && Math.abs(a.reset-b.reset)<=60000;
+const coverage=s=>s.priced?s.priced/(s.priced+s.missing):0;
+function median(values){
+    const n=values.length;
+    if(!n)return null;
+    values.sort((a,b)=>a-b);
+    return (values[Math.floor(n/2)]+values[Math.floor((n-1)/2)])/2;
+}
+function references(snapshot,cycles,now){
+    // Only use finished, non-overlapping windows. A changed reset can end a cycle early.
+    const end=snapshot.reset?Math.min(now,snapshot.reset-snapshot.minutes*60000+60000):now;
+    const candidates=cycles.filter(s=>s.minutes===snapshot.minutes && s.reset<=end &&
+        s.remaining<=90 && coverage(s)>=0.8 && s.priced>=(s.minutes===300?5:30))
+        .sort((a,b)=>b.at-a.at).slice(0,9);
+    if(candidates.length<2)return candidates;
+    const center=median(candidates.map(capacity));
+    if(candidates.length===2 && Math.max(...candidates.map(capacity))>3*Math.min(...candidates.map(capacity)))return [];
+    return candidates.filter(s=>capacity(s)>=center/3 && capacity(s)<=center*3);
+}
 function estimate(snapshot,cycles,now,fromCache){
     const {minutes,at,reset,remaining}=snapshot;
     const expired=reset>0 && reset<=now;
     const fresh=!expired && now-at<=FRESH && !fromCache;
-    const direct=!expired && snapshot.spent!=null;
-    // One vote per completed cycle. Prefer complete samples over partial pricing.
-    const past=cycles.filter(s=>s.minutes===minutes && s.reset<=now && !sameCycle(s,snapshot))
-        .sort((a,b)=>Number(!!a.missing)-Number(!!b.missing) || b.at-a.at).slice(0,9);
-    const saved=cycles.find(s=>sameCycle(s,snapshot));
-    if(!direct && saved)past.unshift(saved);
-    const values=past.map(capacity).sort((a,b)=>a-b);
-    const n=values.length;
-    const median=n?(values[Math.floor(n/2)]+values[Math.floor((n-1)/2)])/2:null;
     const used=100-remaining;
-    const weight=direct?(n?Math.min(1,used/10)*snapshot.priced/(snapshot.priced+snapshot.missing):1):0;
-    const total=direct?capacity(snapshot)*weight+(median||0)*(1-weight):median;
-    const method=total==null?'样本不足':!direct?'历史估算':weight<1?'综合估算':'当期估算';
-    const historyCount=weight===1?0:n;
+    const direct=used>0 && snapshot.spent!=null && Number.isFinite(capacity(snapshot));
+    const past=direct?[]:references(snapshot,cycles,now);
+    const total=direct?capacity(snapshot):median(past.map(capacity));
+    const method=total==null?'样本不足':direct?'当期估算':'历史估算';
+    const historyCount=past.length;
+    const ratio=coverage(snapshot);
+    const confidence=total==null?'不足':!fresh || !direct || used<5 || ratio<0.8?'低':
+        used>=20 && ratio>=0.95 && snapshot.priced>=30?'较高':'中';
     const label=(!fresh?'上次记录 · ':'')+method;
-    return {...snapshot,fresh,expired,fromCache,method,label,historyCount,
+    return {...snapshot,fresh,expired,fromCache,method,label,historyCount,confidence,coverage:ratio,
         historyAt:historyCount?Math.max(...past.map(s=>s.at)):null,
         partial:!!snapshot.missing || (historyCount>0 && past.some(s=>s.missing)),
-        capacity:total,spent:total==null || expired?null:total*used/100,
+        capacity:total,spent:expired?null:snapshot.spent,
         left:total==null || expired?null:total*remaining/100};
 }
 
@@ -60,7 +73,7 @@ function calculate(result,old={},now=Date.now()){
     const byCycle=[];
     function remember(raw){
         const s=point(raw,now);
-        if(!s?.spent || !Number.isFinite(capacity(s)))return;
+        if(!s?.spent || s.remaining>=100 || !Number.isFinite(capacity(s)))return;
         const i=byCycle.findIndex(prev=>sameCycle(prev,s));
         if(i<0)byCycle.push(s);
         else if(s.at>=byCycle[i].at)byCycle[i]=s;
@@ -110,12 +123,12 @@ function calculate(result,old={},now=Date.now()){
 function enrich(result,store,account,distro,onFailure){
     const key=keyFor(account,distro,result.historyScope);
     delete result.historyScope;
-    if(key){
-        const old=store.get(key);
+    if(key || account || result.source==='wsl'){
+        const old=key?store.get(key):undefined;
         const {windows,book}=calculate(result,old);
         result.windows=windows;
         result.ledger=book.days;
-        if(!result.updating && JSON.stringify(old)!==JSON.stringify(book)){
+        if(key && !result.updating && JSON.stringify(old)!==JSON.stringify(book)){
             store.update(key,book).catch(()=>{result.storageFailed=true;onFailure?.();});
         }
     }

@@ -65,6 +65,11 @@ def fork_cases():
     assert not read([meta, own, exact('wrong', user_id='other-user')])[0]
     assert len(result[0]) == 2 and not result[1] and not result[2]
     assert meter.charges(result[0])['usd'] == 2
+    with patch.dict(rates, fast={'input': 2, 'cached_input': 1, 'output': 4}):
+        fast = event('event_msg', type='thread_settings_applied', thread_settings={'service_tier':'priority'})
+        normal = event('event_msg', type='thread_settings_applied', settings={'service_tier':'standard'})
+        rows = read([meta, fast, own, snap(1), normal, exact('r2')])[0]
+        assert [r['usd'] for r in rows] == [2, 1]
     assert read(replay)[0] == []
     assert not read([meta, copied, snap(1)])[0]
     assert not read([meta.replace(owner[0], 'other-account'), own])[0]

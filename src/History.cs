@@ -158,6 +158,7 @@ namespace CodexUsageMonitor
         internal long Offset;
         internal string Stamp, Model, Effort, Turn, Tier, Previous;
         internal bool Explicit, Invalid;
+        internal bool RequireOwnedResponse {get;set;}
         internal Action<DateTimeOffset,Record> OnLimits {get;set;}
         internal List<Record> Data=new List<Record>();
         private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record|compacted)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
@@ -204,12 +205,15 @@ namespace CodexUsageMonitor
             if(record==null)return;
             if(Ledger.Text(record,"type")=="thread_settings_applied")
             {
-                var settings=Ledger.Get(record,"settings") as Record;
-                Tier=Code(record,"service_tier")??Code(settings,"service_tier");
+                var settings=Ledger.Get(record,"thread_settings") as Record ?? Ledger.Get(record,"settings") as Record;
+                Model=Code(settings,"model")??Model;
+                if(record.ContainsKey("service_tier"))Tier=Code(record,"service_tier");
+                else if(settings!=null && settings.ContainsKey("service_tier"))Tier=Code(settings,"service_tier");
                 return;
             }
             if(OnLimits!=null && Ledger.Text(record,"type")=="token_count")
             {
+                if(RequireOwnedResponse && !Explicit)return;
                 var limits=Ledger.Get(record,"rate_limits") as Record;
                 if(limits!=null)OnLimits(when,limits);
             }
@@ -218,6 +222,7 @@ namespace CodexUsageMonitor
             var usage=exact?Ledger.Get(record,"usage") as Record:Ledger.Get(info,"last_token_usage") as Record;
             if(usage==null)return;
             if(exact && Code(record,"thread_id")!=null && Code(record,"thread_id")!=item.Id)return;
+            if(exact && RequireOwnedResponse && (Code(record,"thread_id")!=item.Id || Code(record,"response_id")==null))return;
             long? input=Ledger.Number(usage,"input_tokens"),output=Ledger.Number(usage,"output_tokens");
             if(input==null || output==null || input+output<=0)return;
             if(!exact)

@@ -91,7 +91,8 @@ function activate(ctx) {
                 '请求 '+d.count+' 次，已计价 '+d.priced+' 次',
                 ...limits.map(w=>label(w.minutes)+' 剩余 '+Number(w.remaining.toFixed(1))+'%  ·  '+
                     (w.capacity==null?'等待有效用量':'API 剩余约 '+usd(w.left)+' / 总额约 '+usd(w.capacity))+
-                    (w.label?' · '+w.label+(w.historyCount?'（* 含 '+w.historyCount+' 个历史周期）':''):'')),
+                    (w.label?' · '+w.label+(w.historyCount?'（* 含 '+w.historyCount+' 个历史周期）':''):'')+
+                    (w.confidence && w.capacity!=null?' · 可信度'+w.confidence:'')),
                 ...references.map(w=>label(w.minutes)+' 历史总额约 '+usd(w.capacity)+' · 等待更新'),
                 ...(state.updating?['正在查询 Codex 额度…']:state.quotaFailed?['在线查询失败，显示最近可用记录']:[]),
                 '点击查看用量面板'].join('\n');
