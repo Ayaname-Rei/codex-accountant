@@ -13,7 +13,18 @@ function keyFor(account,distro,scope){
         if(!account?.plan || !account.accountId || !account.userId)return null;
         parts=['windows',account.index,account.bin,account.accountId,account.userId,account.plan];
     }
-    return 'meter.v2.'+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    return (distro?'meter.v2.':'meter.v3.')+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+// Persist only matched, non-reversible references, partitioned by Windows owner.
+function retained(rows,now=Date.now()){
+    return Array.isArray(rows)?rows.filter(r=>typeof r?.ref==='string' && /^[a-f0-9]{128}$/.test(r.ref) &&
+        Number.isSafeInteger(r.at) && r.at<=now && r.at>=now-AGE):[];
+}
+function turnsFor(store,account,found){
+    const key=keyFor(account);
+    const prior=key?retained(store.get(key)?.turns):[];
+    return [...new Set([...found,...prior.map(r=>r.ref)])].slice(0,8192);
 }
 
 // Only persist numeric totals. In particular, never serialize an RPC response or a session.
@@ -126,6 +137,12 @@ function enrich(result,store,account,distro,onFailure){
     if(key || account || result.source==='wsl'){
         const old=key?store.get(key):undefined;
         const {windows,book}=calculate(result,old);
+        if(account && !distro){
+            const refs=new Map();
+            for(const r of [...retained(old?.turns),...retained(result.matchedTurns)])
+                refs.set(r.ref,Math.max(refs.get(r.ref)||0,r.at));
+            book.turns=[...refs].map(([ref,at])=>({ref,at})).sort((a,b)=>b.at-a.at).slice(0,8192);
+        }
         result.windows=windows;
         result.ledger=book.days;
         if(key && !result.updating && JSON.stringify(old)!==JSON.stringify(book)){
@@ -133,6 +150,7 @@ function enrich(result,store,account,distro,onFailure){
         }
     }
     delete result.prior;
+    delete result.matchedTurns;
     delete result.daily;
 }
-module.exports={enrich,calculate,keyFor};
+module.exports={enrich,calculate,keyFor,turnsFor};

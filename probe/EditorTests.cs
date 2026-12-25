@@ -24,6 +24,50 @@ namespace CodexUsageMonitor
             return (Record)Ledger.Json.DeserializeObject(json);
         }
         static Record Part(Record record,string key,int offset=0){return (Record)((object[])record[key])[offset];}
+        static string Digest(string value)
+        {
+            using(var sha=System.Security.Cryptography.SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(value))).Replace("-","").ToLowerInvariant();
+        }
+        static void Resumed(string root,string file,string id,string meta,string limits,DateTimeOffset now)
+        {
+            const string turn="22222222-2222-4222-8222-222222222222",parent="33333333-3333-4333-8333-333333333333";
+            const string owner="PRIVATE-account",user="PRIVATE-user";
+            var proof=Digest(id)+Digest(id+"\n"+turn);
+            var other=Digest(parent)+Digest(parent+"\n"+turn);
+            var usage=new {input_tokens=12000,cached_input_tokens=4000,output_tokens=1000};
+            var foreign=meta.Replace("VS Code","Codex Desktop").Replace("\"originator\"","\"session_id\":\"current\",\"originator\"");
+            var exact=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-5).ToString("o"),type="token_usage_record",
+                payload=new {thread_id=id,session_id="current",turn_id=turn,response_id="resp-id",service_tier="priority",model="gpt-6.3-astra",usage}});
+            var reader=new EditorBridge(null,root,owner,user,"plus");
+            var online=new Record{{"at",now.ToUnixTimeMilliseconds()}};
+            foreach(var minutes in new[]{300,10080})online[minutes==300?"primary":"secondary"]=new Record{
+                {"windowDurationMins",minutes},{"usedPercent",25},{"resetsAt",now.AddHours(4).ToUnixTimeSeconds()}};
+            Func<EditorBridge,string[],Record> read=(meter,refs)=>(Record)Ledger.Json.DeserializeObject(
+                Ledger.Json.Serialize(meter.Read(new string[0],now,online,refs)));
+            var snapshot=Ledger.Json.Serialize(new {timestamp=now.ToString("o"),type="event_msg",payload=new {
+                type="token_count",info=new {last_token_usage=usage,total_token_usage=usage}}});
+            File.WriteAllLines(file,new[]{foreign,exact,exact,exact.Replace(turn,parent).Replace("resp-id","unrelated"),
+                exact.Replace("current","previous").Replace("resp-id","old"),exact.Replace(id,parent).Replace("resp-id","fork"),
+                exact.Replace("\"usage\"","\"account_id\":\"other\",\"usage\"").Replace("resp-id","conflict"),snapshot,limits});
+            Assert((int)Part(read(reader,new[]{other}),"periods",2)["count"]==0,"wrong thread excluded");
+            var report=read(reader,new[]{proof,proof});
+            var usage30=Part(report,"periods",2);
+            Assert((int)usage30["count"]==1 && (int)usage30["recovered"]==1 && (int)usage30["tokens"]==13000 &&
+                Convert.ToDecimal(usage30["usd"])==.2112m,"one verified resumed response");
+            Assert((string)Part(report,"matchedTurns")["ref"]==proof && ((object[])report["matchedTurns"]).Length==1,"digest only");
+            foreach(int i in new[]{0,1})Assert(Convert.ToDecimal(Part(report,"windows",i)["spent"])==.2112m &&
+                Convert.ToDecimal(Part(report,"windows",i)["capacity"])==.8448m,"resumed quotas");
+            Assert((int)Part(read(reader,new string[0]),"periods",2)["count"]==0,"proof removed");
+            foreach(var wrong in new[]{new EditorBridge(null,root,"other",user),new EditorBridge(null,root,owner,"other")})
+                Assert((int)Part(read(wrong,new[]{proof}),"periods",2)["count"]==0,"resumed identity isolation");
+            var child=foreign.Replace("\"originator\"","\"parent_thread_id\":\""+parent+"\",\"originator\"");
+            var review=exact.Replace("\"usage\"","\"root_turn_id\":\""+turn+"\",\"usage\"").Replace("gpt-6.3-astra","codex-auto-review");
+            File.WriteAllLines(file,new[]{child,review,review,exact.Replace("resp-id","unrelated")});
+            var childRows=Part(read(new EditorBridge(null,root,owner,user),new[]{other}),"periods",2);
+            Assert((int)childRows["count"]==1 && (int)childRows["priced"]==0 && childRows["usd"]==null,"matched child, no invented charge");
+            Console.WriteLine("PASS verified cross-client turns, replay, sessions, users, quota windows and child reviews");
+        }
         static void Accounts(string root,string data,string file,string id,string project,string call,string limits,DateTimeOffset now)
         {
             const string account="PRIVATE-account",user="PRIVATE-user";
@@ -119,6 +163,7 @@ namespace CodexUsageMonitor
             Assert((int)legacy["tokens"]==13000 && (int)legacy["count"]==1
                 && legacyUsd==.1056m,"legacy settings standard");
             Console.WriteLine("PASS priority pricing, snapshot dedup, legacy snapshot and settings tier");
+            Resumed(root,file,id,meta,limits,now);
         }
         static void Main()
         {

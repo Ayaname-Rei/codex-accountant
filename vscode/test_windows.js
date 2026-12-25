@@ -4,6 +4,16 @@ const {EventEmitter}=require('node:events');
 const {PassThrough}=require('node:stream');
 const path=require('node:path');
 const {read}=require('./windows');
+const {turnReference,turnReader}=require('./windows');
+const {createHash}=require('node:crypto');
+const hash=s=>createHash('sha256').update(s).digest('hex');
+const thread='11111111-1111-4111-8111-111111111111',turn='22222222-2222-4222-8222-222222222222';
+const completion='2026-12-26 01:22:33.456 [info] Reasoning summary item completed itemId=test summary=private text summaryPartCount=1 threadId='+thread+' turnId='+turn;
+assert.equal(turnReference(completion),hash(thread)+hash(thread+'\n'+turn));
+assert.notEqual(turnReference(completion.replace(thread,turn)),turnReference(completion));
+for(const line of [completion+' extra',completion.slice(0,-1),completion.replace('Reasoning','Other'),
+    completion.replace('turnId','other'),completion.replace(thread,'missing'),completion.replace(' [info]',' [error]')])
+    assert.equal(turnReference(line),undefined);
 const host={env:{},extensions:{getExtension:id=>id==='openai.chatgpt' &&
     {extensionPath:'C:\\Extension',extensionUri:{scheme:'file'}}},workspace:{getConfiguration:()=>({get(){}})}};
 const owner={account:{type:'chatgpt',planType:'plus',email:'private@example.org'},
@@ -49,6 +59,8 @@ async function query(answers,previous,mode='local',interval=120,custom=false){
 }
 const who=value=>['account/read',value], limits=value=>['account/rateLimits/read',value];
 async function main(){
+    assert.deepEqual(await turnReader()({scheme:'vscode-remote'}),[]);
+    assert.deepEqual(await turnReader()({scheme:'file',fsPath:path.resolve('not-a-log-root')}),[]);
     const first=await query([who(owner),limits(quota),who(owner)]);
     assert.ok(first.changed && first.display==='pr***@example.org · 账户尾号 ccount · PLUS');
     assert.equal(first.index,'D:\\Mock');

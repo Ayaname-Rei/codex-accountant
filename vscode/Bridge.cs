@@ -30,7 +30,23 @@ namespace CodexUsageMonitor
     {
         readonly string data,root,account,user,plan;
         readonly Dictionary<MeterFile,Dictionary<string,QuotaSample>> snapshots=new Dictionary<MeterFile,Dictionary<string,QuotaSample>>();
-        readonly Dictionary<string,Tuple<string,bool?,bool>> ownership=new Dictionary<string,Tuple<string,bool?,bool>>();
+        sealed class Session
+        {
+            internal bool Fork,Native;
+            internal string Parent,Id;
+        }
+        readonly Dictionary<string,Tuple<string,bool?,Session>> ownership=new Dictionary<string,Tuple<string,bool?,Session>>();
+        readonly Dictionary<MeterFile,Session> resumed=new Dictionary<MeterFile,Session>();
+        readonly HashSet<string> turnKeys=new HashSet<string>(),threadKeys=new HashSet<string>();
+        static string Digest(string value)
+        {
+            using(var hash=SHA256.Create())
+                return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(value))).Replace("-","").ToLowerInvariant();
+        }
+        static string Reference(string thread,string turn)
+        {
+            return string.IsNullOrEmpty(thread) || string.IsNullOrEmpty(turn)?null:Digest(thread)+Digest(thread+"\n"+turn);
+        }
         readonly string catalog=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"prices.json");
         readonly Dictionary<string,MeterFile> live=new Dictionary<string,MeterFile>();
         Dictionary<string,MeterFile> cache=new Dictionary<string,MeterFile>();
@@ -61,7 +77,7 @@ namespace CodexUsageMonitor
             {
                 try
                 {
-                    if(line.Length>65536)throw new InvalidDataException();
+                    if(line.Length>1200000)throw new InvalidDataException();
                     var request=Ledger.Json.DeserializeObject(line) as Record;
                     if(request==null)throw new InvalidDataException();
                     var account=Ledger.Text(request,"accountId");
@@ -82,7 +98,8 @@ namespace CodexUsageMonitor
                         reader=new EditorBridge(home,dir,account,user,plan);
                     }
                     var keys=(Ledger.Get(request,"folders") as object[]??new object[0]).OfType<string>();
-                    Console.WriteLine(Ledger.Json.Serialize(reader.Read(keys,DateTimeOffset.UtcNow,Ledger.Get(request,"quota") as Record)));
+                    var turns=(Ledger.Get(request,"turns") as object[]??new object[0]).OfType<string>();
+                    Console.WriteLine(Ledger.Json.Serialize(reader.Read(keys,DateTimeOffset.UtcNow,Ledger.Get(request,"quota") as Record,turns)));
                 }
                 catch(Exception)
                 {
@@ -123,9 +140,9 @@ namespace CodexUsageMonitor
             }
         }
         // Only inspect the first record. No inference from filenames, cwd, email or conversation text.
-        bool? Owned(string path,string id,out bool fork)
+        bool? Owned(string path,string id,out Session session)
         {
-            fork=false;
+            session=new Session();
             try
             {
                 using(var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
@@ -142,10 +159,12 @@ namespace CodexUsageMonitor
                     var header=Ledger.Json.DeserializeObject(line.ToString()) as Record;
                     var meta=Ledger.Get(header,"payload") as Record;
                     if(Ledger.Text(header,"type")!="session_meta" || Ledger.Text(meta,"id")!=id)return null;
-                    fork=Ledger.Text(meta,"forked_from_id")!=null || Ledger.Text(meta,"parent_thread_id")!=null;
+                    session.Parent=Ledger.Text(meta,"parent_thread_id");
+                    session.Id=Ledger.Text(meta,"session_id");
+                    session.Fork=Ledger.Text(meta,"forked_from_id")!=null || session.Parent!=null;
                     var client=Ledger.Text(meta,"originator");
-                    if(client!="VS Code" && client!="codex_vscode" && client!="codex_vscode_copilot" &&
-                        !(string.IsNullOrEmpty(client) && Ledger.Text(meta,"source")=="vscode"))return false;
+                    session.Native=client=="VS Code" || client=="codex_vscode" || client=="codex_vscode_copilot" ||
+                        (string.IsNullOrEmpty(client) && Ledger.Text(meta,"source")=="vscode");
                     string a=Ledger.Text(meta,"creator_account_id"),u=Ledger.Text(meta,"creator_user_id");
                     if(string.IsNullOrEmpty(a) || string.IsNullOrEmpty(u))return null;
                     return a==account && u==user;
@@ -155,6 +174,15 @@ namespace CodexUsageMonitor
             catch(InvalidOperationException){return null;}
             catch(IOException){return null;}
             catch(UnauthorizedAccessException){return null;}
+        }
+        bool AllowedResponse(Record record,Session session)
+        {
+            foreach(var key in new[]{"account_id","creator_account_id","chatgpt_account_id","user_id","creator_user_id"})
+                if(record.ContainsKey(key) && Ledger.Text(record,key)!=(key.EndsWith("user_id")?user:account))return false;
+            if(session.Native)return true;
+            // Never infer a foreign turn from nearby context or replayed snapshots.
+            return !string.IsNullOrEmpty(Ledger.Text(record,"turn_id")) &&
+                (session.Id==null || Ledger.Text(record,"session_id")==session.Id);
         }
         IEnumerable<MeterFile> Direct(DateTimeOffset now,Dictionary<string,HistoryThread> books)
         {
@@ -173,30 +201,43 @@ namespace CodexUsageMonitor
                     seen.Add(path);
                     var f=new FileInfo(path);
                     string prefix=f.CreationTimeUtc.Ticks+".",stamp=prefix+Stamp(path);
-                    bool fork=false;
+                    Session session=null;
                     if(account!=null)
                     {
-                        Tuple<string,bool?,bool> match;
+                        Tuple<string,bool?,Session> match;
                         if(!ownership.TryGetValue(path,out match) || match.Item1!=stamp)
-                            ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id,out fork),fork);
+                            ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id,out session),session);
                         if(!match.Item2.HasValue)unknown++;
                         if(match.Item2!=true){live.Remove(path);continue;}
-                        fork=match.Item3;
+                        session=match.Item3;
+                        if(!session.Native && !threadKeys.Contains(Digest(t.Id)) &&
+                            (session.Parent==null || !threadKeys.Contains(Digest(session.Parent)))){live.Remove(path);continue;}
+                        prefix+=session.Native?"native.":"resumed.";
+                        stamp=prefix+Stamp(path);
                     }
                     MeterFile file;
                     if(!live.TryGetValue(path,out file) || file.Stamp!=stamp)
                     {
                         if(file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(prefix,StringComparison.Ordinal))
                         {
-                            var cycles=account==null?null:new Dictionary<string,QuotaSample>();
-                            file=new MeterFile{RequireOwnedResponse=fork,OnLimits=(at,limits)=>Limits(at,limits,cycles)};
-                            if(cycles!=null)snapshots[file]=cycles;
+                            file=new MeterFile();
+                            if(session!=null){
+                                file.RequireOwnedResponse=session.Fork || !session.Native;
+                                file.ResponseAllowed=r=>AllowedResponse(r,session);
+                            }
+                            // A mixed thread's token_count has no trustworthy client attribution.
+                            if(session==null || session.Native){
+                                var cycles=account==null?null:new Dictionary<string,QuotaSample>();
+                                file.OnLimits=(at,limits)=>Limits(at,limits,cycles);
+                                if(cycles!=null)snapshots[file]=cycles;
+                            }
                         }
                         file.Append(path,t,f.Length,null);
                         file.Stamp=stamp;
                         live[path]=file;
                         parsed.Remove(file);
                     }
+                    if(session!=null && !session.Native)resumed[file]=session;
                     yield return file;
                 }
             }
@@ -221,13 +262,13 @@ namespace CodexUsageMonitor
                 return "codex-"+BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(
                     folder.TrimEnd('\\','/').ToUpperInvariant()))).Replace("-","");
         }
-        static object Summary(List<UsageAttempt> rows,DateTime today)
+        static object Summary(List<UsageAttempt> rows,HashSet<UsageAttempt> recovered)
         {
             var priced=rows.Where(r=>r.Price.HasValue).ToList();
             var input=rows.Sum(r=>r.Input??0);
             var cached=rows.Sum(r=>r.Cached??0);
             return new {
-                count=rows.Count,priced=priced.Count,tokens=rows.Sum(r=>r.Total??0),input,cached,
+                count=rows.Count,recovered=rows.Count(recovered.Contains),priced=priced.Count,tokens=rows.Sum(r=>r.Total??0),input,cached,
                 output=rows.Sum(r=>r.Output??0),usd=priced.Count==0?(decimal?)null:priced.Sum(r=>r.Price),
                 models=rows.GroupBy(r=>r.Model).OrderByDescending(g=>g.Sum(r=>r.Total??0)).Take(6)
                     .Select(g=>new {name=g.Key,count=g.Count(),tokens=g.Sum(r=>r.Total??0),
@@ -236,9 +277,17 @@ namespace CodexUsageMonitor
                     tokens=r.Total,usd=r.Price,status=r.Status,speed=ResponseTiming.Throughput(r),first=ResponseTiming.First(r)}).ToArray()
             };
         }
-        internal object Read(IEnumerable<string> folders,DateTimeOffset now,Record quota=null)
+        internal object Read(IEnumerable<string> folders,DateTimeOffset now,Record quota=null,IEnumerable<string> turnsFromEditor=null)
         {
             gaps=unknown=0;
+            resumed.Clear();turnKeys.Clear();threadKeys.Clear();
+            if(account!=null && turnsFromEditor!=null)
+                foreach(var key in turnsFromEditor.Take(8192))
+                    if(key.Length==128 && System.Text.RegularExpressions.Regex.IsMatch(key,"^[0-9a-f]+$")){
+                        turnKeys.Add(key);threadKeys.Add(key.Substring(0,64));
+                    }
+            var matched=new Dictionary<string,long>();
+            var recovered=new HashSet<UsageAttempt>();
             var zone=TimeSpan.FromHours(8);
             var today=now.ToOffset(zone).Date;
             var books=new Dictionary<string,HistoryThread>();
@@ -290,9 +339,21 @@ namespace CodexUsageMonitor
                     foreach(var row in list)row.Price=prices.Cost(row);
                 }
                 next[file]=list;
+                Session session;
+                resumed.TryGetValue(file,out session);
                 foreach(var row in list)
                 {
                     if(row.Time>now || row.Time.ToOffset(zone).Date<today.AddDays(-29))continue;
+                    if(session!=null)
+                    {
+                        var key=Reference(row.Thread,row.Turn);
+                        if(!turnKeys.Contains(key))
+                            key=Reference(session.Parent,Ledger.Text(row.Post,"root"));
+                        if(!turnKeys.Contains(key))continue;
+                        long previous;matched.TryGetValue(key,out previous);
+                        matched[key]=Math.Max(previous,row.Time.ToUnixTimeMilliseconds());
+                        recovered.Add(row);
+                    }
                     HistoryThread book;
                     if(!books.TryGetValue(row.Thread,out book))books[row.Thread]=book=new HistoryThread{Id=row.Thread};
                     book.Rows.Add(row);
@@ -385,11 +446,12 @@ namespace CodexUsageMonitor
                     priced=g.Count(r=>r.Price.HasValue),usd=g.Any(r=>r.Price.HasValue)?g.Sum(r=>r.Price):null}).ToArray();
             return new {
                 source=account!=null?"vscode":root==null?"desktop":"direct",workspace,gaps,warning,
+                matchedTurns=matched.Select(p=>new { @ref=p.Key,at=p.Value }).ToArray(),
                 available=root!=null || File.Exists(dbPath) || cache.Count>0,
                 windows,prior,daily=totals,at=now.ToUnixTimeMilliseconds(),last=selected.Count==0?(long?)null:selected[0].Time.ToUnixTimeMilliseconds(),
                 days=Enumerable.Range(0,7).Select(i=>{var d=today.AddDays(i-6);return new {day=d.ToString("MM-dd",CultureInfo.InvariantCulture),
                     tokens=daily.ContainsKey(d)?daily[d]:0};}).ToArray(),
-                periods=new[]{1,7,30}.Select(n=>Summary(selected.Where(r=>r.Time.ToOffset(zone).Date>=today.AddDays(1-n)).ToList(),today)).ToArray()
+                periods=new[]{1,7,30}.Select(n=>Summary(selected.Where(r=>r.Time.ToOffset(zone).Date>=today.AddDays(1-n)).ToList(),recovered)).ToArray()
             };
         }
     }

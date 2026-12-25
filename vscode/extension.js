@@ -64,6 +64,7 @@ function activate(ctx) {
     let selection=wsl()?'wsl':ctx.globalState.get('windowsSource','vscode');
     const accountMode=()=>!wsl() && selection==='vscode';
     const automatic=()=>wsl() || accountMode();
+    const readTurns=windows.turnReader();
     let controller,account,activeDistro;
     let project = ctx.workspaceState.get('project',false);
     let child, timer, quotaTimer, deadline, panel, state = {loading:true}, busy=false, disposed=false;
@@ -143,7 +144,10 @@ function activate(ctx) {
                 const next=await windows.read(vscode,ctx.extension.packageJSON.version,current.signal,mode,quotaSeconds(),account,
                     ()=>{if(!current.signal.aborted){state={loading:true};draw();}});
                 if(current.signal.aborted)return;
+                const turns=await readTurns(ctx.logUri);
+                if(current.signal.aborted)return;
                 account=next;
+                request.turns=history.turnsFor(ctx.globalState,next,turns);
                 Object.assign(request,{index:next.index,accountId:next.accountId,userId:next.userId,plan:next.plan,quota:next.quota});
             } catch(e) {
                 if(current.signal.aborted)return;

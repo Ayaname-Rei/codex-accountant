@@ -10,7 +10,9 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 ## VS Code preview
 
-[Download 0.3.0](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.3.0) or build the [Windows x64 extension](vscode/README.md) from source with PowerShell 7, Node.js 20+ and Python 3.9+ using `./vscode/Package.ps1`. In 0.3.0, local windows on Windows default to the official Codex extension's login and filter usage by account, user and VS Code origin. The desktop ledger and directory modes remain optional. Remote - WSL windows use Python 3 to meter the current account inside the distribution. Both account modes pause in restricted windows. Set `codexAccountant.quotaRefreshSeconds` to `0` to switch from two-minute quota checks to manual checks.
+[Download 0.4.3](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.4.3) or build the [Windows x64 extension](vscode/README.md) from source with PowerShell 7, Node.js 20+ and Python 3.9+ using `./vscode/Package.ps1`. Reload VS Code after upgrading.
+
+Windows uses the official Codex extension's login and checks both account and user. Version 0.4.3 also counts verified turns when you resume a desktop or CLI conversation in VS Code. It matches thread and turn IDs from local Codex extension logs. Missing logs can cause undercounting. Remote - WSL windows use Python 3 to meter the current account separately inside the distribution. Both account modes pause in restricted windows. Set `codexAccountant.quotaRefreshSeconds` to `0` to switch from two-minute quota checks to manual checks.
 
 ## Response performance in 0.8.0
 

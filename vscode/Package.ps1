@@ -1,5 +1,6 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 $ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $package = Get-Content -LiteralPath vscode/package.json -Encoding utf8 -Raw | ConvertFrom-Json

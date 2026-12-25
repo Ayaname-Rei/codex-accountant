@@ -159,6 +159,7 @@ namespace CodexUsageMonitor
         internal string Stamp, Model, Effort, Turn, Tier, Previous;
         internal bool Explicit, Invalid;
         internal bool RequireOwnedResponse {get;set;}
+        internal Func<Record,bool> ResponseAllowed {get;set;}
         internal Action<DateTimeOffset,Record> OnLimits {get;set;}
         internal List<Record> Data=new List<Record>();
         private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record|compacted)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
@@ -218,6 +219,7 @@ namespace CodexUsageMonitor
                 if(limits!=null)OnLimits(when,limits);
             }
             bool exact=kind=="token_usage_record";
+            if(exact && ResponseAllowed!=null && !ResponseAllowed(record))return;
             var info=Ledger.Get(record,"info") as Record;
             var usage=exact?Ledger.Get(record,"usage") as Record:Ledger.Get(info,"last_token_usage") as Record;
             if(usage==null)return;

@@ -126,11 +126,13 @@ function render(){
    d.source==='direct'?'本机目录 · 全部账户':'桌面账本 · 全部账户';
  $('meta').textContent=(d.restricted?'受限模式 · ':'')+(empty?'等待数据':origin+' · 最近请求 '+date(d.last)+' · 读取 '+date(d.at).slice(-5));
  const message=d.loading?'正在读取本机计量…':d.error||(!d.available?(d.restricted?'未找到 Windows 桌面账本。':'未找到桌面账本。点击“数据来源”选择本机 Codex 数据目录。'):
- [d.warning,d.storageFailed?'本地历史保存失败，本次仍可查看。':'',d.gaps?'有 '+d.gaps+' 项历史缺失、压缩或无法解析，统计可能偏低。':''].filter(Boolean).join(' '));
+ [d.warning,d.storageFailed?'本地历史保存失败，本次仍可查看。':'',d.gaps?'有 '+d.gaps+' 项历史缺失、压缩或无法解析，统计可能偏低。':'',
+  ide && !d.periods[range].count?(d.workspace?'此工作区暂无匹配请求，可切换到全部工作区查看。':'本周期暂无可核实的 VS Code 请求。跨端续聊需要本地扩展记录对应轮次，可能延迟显示。'):''].filter(Boolean).join(' '));
  $('message').textContent=message;
  $('message').className=message?'warn':'';
  if(empty)return;
- $('range').textContent=d.workspace?'当前工作区':d.wsl?'WSL 当前账户全部':ide?'VS Code 当前账户全部':'本机全部';
+ $('range').textContent=(d.workspace?'当前工作区':d.wsl?'WSL 当前账户全部':ide?'VS Code 当前账户全部':'本机全部')+
+   (ide && d.periods[range].recovered?' · 含跨端续聊 '+d.periods[range].recovered+' 次':'');
  $('poll').textContent=d.account?(d.updating?'正在查询 Codex 额度…':d.quotaFailed?'在线查询失败，仅显示可核实的记录':
    d.quotaSeconds?'每 '+d.quotaSeconds/60+' 分钟查询 · 点击刷新可立即更新':'手动查询'):'本机计量';
  $('notes').textContent=d.account?'额度比例属于整个账户。当期估算按'+(ide?'本机 VS Code':'本发行版')+'当前账户全部工作区的同期已计价费用除以已用比例计算。当期样本不足时参考同一套餐的历史周期中位数。其他设备的消耗、缺价和百分比取整都会影响金额。两个周期不可相加。统计时间为 UTC+08。':localNotes;

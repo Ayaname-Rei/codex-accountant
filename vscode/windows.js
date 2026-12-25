@@ -2,6 +2,65 @@
 const path = require('node:path');
 const {spawn} = require('node:child_process');
 const {createInterface} = require('node:readline');
+const fs = require('node:fs/promises');
+const {createHash} = require('node:crypto');
+
+// A resumed thread retains its original creator. Accept only the official local
+// extension's structured completion suffix, never arbitrary mentions of IDs.
+const uuid='[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}';
+const completion=new RegExp(' summaryPartCount=\\d+ threadId=('+uuid+') turnId=('+uuid+')$');
+const hash=s=>createHash('sha256').update(s).digest('hex');
+function turnReference(line){
+    if(!/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[info\] Reasoning summary item completed itemId=\S+ summary=/.test(line))return;
+    const match=completion.exec(line);
+    if(match)return hash(match[1])+hash(match[1]+'\n'+match[2]);
+}
+
+// Limit discovery to the current VS Code instance's log root, including older
+// windows. Keep only digests in memory. Missing/rotated logs must not block reads.
+function turnReader(){
+    const cache=new Map();
+    async function children(dir,pattern){
+        const entries=await fs.readdir(dir,{withFileTypes:true}).catch(()=>[]);
+        return entries.filter(e=>e.isDirectory() && !e.isSymbolicLink() && pattern.test(e.name))
+            .map(e=>path.join(dir,e.name)).sort().reverse();
+    }
+    return async logUri=>{
+        if(logUri?.scheme!=='file')return [];
+        const root=path.resolve(logUri.fsPath,'../../../..');
+        if(path.basename(root)!=='logs')return [];
+        const files=new Set(),refs=new Set();
+        for(const session of (await children(root,/^\d{8}T\d{6}$/)).slice(0,32)){
+            for(const win of await children(session,/^window\d+$/)){
+                const host=path.join(win,'exthost'),ext=path.join(host,'openai.chatgpt');
+                try{
+                    if(!(await fs.lstat(host)).isDirectory() || !(await fs.lstat(ext)).isDirectory())continue;
+                    const file=path.join(ext,'Codex.log');
+                    const stat=await fs.lstat(file);
+                    if(!stat.isFile() || Date.now()-stat.mtimeMs>30*86400000)continue;
+                    files.add(file);
+                    const stamp=stat.ino+':'+stat.size+':'+stat.mtimeMs;
+                    if(cache.get(file)?.stamp!==stamp){
+                        const turns=new Set();
+                        const handle=await fs.open(file,'r');
+                        try{
+                            const start=Math.max(0,stat.size-16*1024*1024);
+                            const lines=createInterface({input:handle.createReadStream({start,autoClose:false}),crlfDelay:Infinity});
+                            for await(const line of lines){
+                                const ref=turnReference(line);
+                                if(ref)turns.add(ref);
+                            }
+                        }finally{await handle.close();}
+                        cache.set(file,{stamp,turns});
+                    }
+                    for(const ref of cache.get(file).turns)refs.add(ref);
+                }catch{/* Optional evidence. Account and native metering remain available. */}
+            }
+        }
+        for(const file of cache.keys())if(!files.has(file))cache.delete(file);
+        return [...refs];
+    };
+}
 
 class AccountError extends Error {}
 
@@ -121,4 +180,4 @@ async function read(vscode,version,signal,mode,interval,previous,onIdentity,star
         }
     }
 }
-module.exports={read,AccountError};
+module.exports={read,AccountError,turnReference,turnReader};

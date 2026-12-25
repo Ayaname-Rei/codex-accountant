@@ -1,10 +1,10 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {calculate,keyFor,enrich}=require('./history');
+const {calculate,keyFor,enrich,turnsFor}=require('./history');
 const now=1797300000000, hour=3600000, day=hour*24;
 const owner={accountId:'secret-account',userId:'secret-user',plan:'plus',bin:'secret-program',index:'secret-dir'};
 const key=keyFor(owner);
-assert.match(key,/^meter\.v2\./);
+assert.match(key,/^meter\.v3\./);
 for(const field of Object.keys(owner))assert.notEqual(key,keyFor({...owner,[field]:'other'}));
 assert.equal(keyFor({...owner,plan:''}),null);
 const scope='a'.repeat(64);
@@ -91,7 +91,16 @@ const realNow=Date.now();
 Date.now=()=>now;
 try{
     const input=structuredClone(source);
+    const ref='a'.repeat(128);
+    input.matchedTurns=[{ref,at:now,content:'secret'},{ref:'b'.repeat(128),at:now-31*day},{ref:'secret',at:now}];
     enrich(input,store,owner);
+    assert.ok(!('matchedTurns' in input));
+    assert.deepEqual(turnsFor(store,owner,[ref]),[ref]);
+    assert.deepEqual(turnsFor(store,{...owner,userId:'other'},[]),[]);
+    assert.deepEqual(turnsFor(store,{...owner,accountId:'other'},[]),[]);
+    assert.deepEqual(turnsFor(store,{...owner,index:'other'},[]),[]);
+    assert.deepEqual(turnsFor(store,{...owner,bin:'other'},[]),[]);
+    assert.deepEqual(turnsFor(store,{...owner,plan:'other'},[]),[]);
     assert.ok(!('prior' in input) && !('daily' in input));
     assert.ok(!JSON.stringify([...state]).includes('secret'));
     const other={windows:[]};
@@ -108,6 +117,7 @@ try{
     const restart={get:k=>JSON.parse(JSON.stringify(state.get(k) || null)),async update(){}};
     const win={windows:[]}, wslA={windows:[],historyScope:scope}, wslB={windows:[],historyScope:scope};
     enrich(win,restart,owner);
+    assert.deepEqual(turnsFor(restart,owner,[]),[ref]);
     enrich(wslA,restart,null,'Ubuntu');
     enrich(wslB,restart,null,'Debian');
     assert.equal(win.windows[0].capacity,40);

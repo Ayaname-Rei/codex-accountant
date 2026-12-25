@@ -85,6 +85,11 @@ const editor={...data,source:'vscode',account:'te***@example.org · 账户尾号
 listener({data:editor});
 assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
 assert.ok(controls.range.textContent.includes('VS Code'));
+listener({data:{...editor,periods:[today,{...today,recovered:2},today]}});
+assert.ok(controls.range.textContent.includes('跨端续聊 2 次'));
+listener({data:{...editor,periods:[today,{...today,count:0},today]}});
+assert.ok(controls.message.textContent.includes('跨端续聊'));
+assert.ok(!controls.range.textContent.includes('跨端续聊'));
 const sample={...data.windows[0],label:'历史估算',confidence:'低',spent:null,historyCount:2,historyAt:Date.now()};
 const past={...data.windows[1],expired:true,label:'上次记录 · 历史估算',left:null};
 listener({data:{...editor,windows:[sample,past],ledger:[{day:20000,tokens:900,count:2,priced:2,usd:8}]}});
