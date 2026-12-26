@@ -85,6 +85,11 @@ const editor={...data,source:'vscode',account:'te***@example.org · 账户尾号
 listener({data:editor});
 assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
 assert.ok(controls.range.textContent.includes('VS Code'));
+listener({data:{...editor,windows:[{...editor.windows[0],inferred:2,inferredUsd:1.25}]}});
+assert.ok(JSON.stringify(controls.limits).includes('2 次续聊推断，约 $1.25'));
+assert.ok(controls.notes.textContent.includes('两个在线重置时间'));
+listener({data:{...editor,windows:[{...editor.windows[0],minutes:10080,restored:3,restoredUsd:1.25}]}});
+assert.ok(JSON.stringify(controls.limits).includes('补回 3 次已核对费用，约 $1.25'));
 listener({data:{...editor,periods:[today,{...today,recovered:2},today]}});
 assert.ok(controls.range.textContent.includes('跨端续聊 2 次'));
 listener({data:{...editor,periods:[today,{...today,count:0},today]}});

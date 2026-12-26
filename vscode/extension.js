@@ -148,7 +148,8 @@ function activate(ctx) {
                 if(current.signal.aborted)return;
                 account=next;
                 request.turns=history.turnsFor(ctx.globalState,next,turns);
-                Object.assign(request,{index:next.index,accountId:next.accountId,userId:next.userId,plan:next.plan,quota:next.quota});
+                Object.assign(request,{index:next.index,accountId:next.accountId,userId:next.userId,plan:next.plan,
+                    quota:history.windowsQuota(ctx.globalState,next)});
             } catch(e) {
                 if(current.signal.aborted)return;
                 return fail(e instanceof windows.AccountError?e.message:'无法查询 VS Code 账户，请确认官方 Codex 扩展可用并重试。');
@@ -207,7 +208,7 @@ function activate(ctx) {
             '此窗口自动读取 WSL（'+(state.distro || wslDistro() || '未知')+'）中 Codex 当前账户的会话。额度由该发行版的 Codex 查询，切换账户后点击刷新即可。');
         if(restricted())return vscode.window.showInformationMessage('请在受信任窗口中切换数据来源。');
         const pick=await vscode.window.showQuickPick([
-            {label:'VS Code 当前账户（默认）',description:'自动识别 Codex 登录，只统计该账户的 VS Code 会话',key:'vscode'},
+            {label:'VS Code 当前账户（默认）',description:'明细限 VS Code，额度按 Windows 本机可核对的账户用量估算',key:'vscode'},
             {label:'桌面账本',description:'桌面应用的本机合计与额度快照，不区分账户',key:'desktop'},
             {label:'直接读取 Codex 计量',description:'指定本机目录，不区分账户和客户端',key:'direct'}
         ],{title:'选择数据来源 · 各来源独立统计'});

@@ -10,9 +10,11 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 ## VS Code preview
 
-[Download 0.4.3](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.4.3) or build the [Windows x64 extension](vscode/README.md) from source with PowerShell 7, Node.js 20+ and Python 3.9+ using `./vscode/Package.ps1`. Reload VS Code after upgrading.
+[Download the VS Code extension](https://github.com/Ayaname-Rei/codex-accountant/releases?q=vscode-v) or build the [Windows x64 extension](vscode/README.md) from source with PowerShell 7, Node.js 20+ and Python 3.9+ using `./vscode/Package.ps1`. Reload VS Code after upgrading.
 
-Windows uses the official Codex extension's login and checks both account and user. Version 0.4.3 also counts verified turns when you resume a desktop or CLI conversation in VS Code. It matches thread and turn IDs from local Codex extension logs. Missing logs can cause undercounting. Remote - WSL windows use Python 3 to meter the current account separately inside the distribution. Both account modes pause in restricted windows. Set `codexAccountant.quotaRefreshSeconds` to `0` to switch from two-minute quota checks to manual checks.
+Version 0.4.5 fixes Windows quota estimates for resumed conversations, long tool calls and one-second shifts in reset times. Five-hour and weekly percentages come from the account. The extension estimates their API value from local usage. The panel labels inferred costs for resumed turns and amounts recovered from a completed window. Neither changes the editor's daily ledger or workspace totals.
+
+Windows uses the official Codex extension's login and checks both account and user. Remote - WSL windows use Python 3 to meter the current account separately inside the distribution. Both account modes pause in restricted windows. Set `codexAccountant.quotaRefreshSeconds` to `0` to switch from two-minute quota checks to manual checks.
 
 ## Response performance in 0.8.0
 

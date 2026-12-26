@@ -161,6 +161,10 @@ namespace CodexUsageMonitor
         internal bool RequireOwnedResponse {get;set;}
         internal Func<Record,bool> ResponseAllowed {get;set;}
         internal Action<DateTimeOffset,Record> OnLimits {get;set;}
+        // Only the editor opts in. One token_count can corroborate at most one
+        // preceding response, even across an incremental read boundary.
+        internal Action<Record,DateTimeOffset,Record> OnPairedUsage {get;set;}
+        private Record awaitingSnapshot;
         internal List<Record> Data=new List<Record>();
         private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record|compacted)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
         private static readonly Regex MeterEvent=new Regex(@"^\s*""type""\s*:\s*""(token_count|thread_settings_applied)""",RegexOptions.Compiled);
@@ -181,11 +185,13 @@ namespace CodexUsageMonitor
             if(!DateTimeOffset.TryParse(m.Groups[1].Value,CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out when))return;
             if(kind=="compacted")
             {
+                awaitingSnapshot=null;
                 Samples.Add(new WindowSample{Stamp=when.ToUnixTimeMilliseconds(),Compact=true});
                 return;
             }
             if(kind=="turn_context")
             {
+                awaitingSnapshot=null;
                 Effort=null; Turn=null;
                 var found=new HashSet<string>();
                 foreach(Match pair in Context.Matches(line))
@@ -201,6 +207,8 @@ namespace CodexUsageMonitor
                 return;
             }
             if(kind=="event_msg" && !MeterEvent.IsMatch(line.Substring(m.Length,Math.Min(80,line.Length-m.Length)))) return;
+            var previous=awaitingSnapshot;
+            awaitingSnapshot=null;
             var raw=Ledger.Json.DeserializeObject(line) as Record;
             var record=Ledger.Get(raw,"payload") as Record;
             if(record==null)return;
@@ -229,6 +237,9 @@ namespace CodexUsageMonitor
             if(input==null || output==null || input+output<=0)return;
             if(!exact)
             {
+                if(previous!=null && OnPairedUsage!=null &&
+                    Fields.Select((key,i)=>Ledger.Number(usage,key)==Ledger.Number(previous,Keys[i])).All(equal=>equal))
+                    OnPairedUsage(previous,when,record);
                 var cumulative=Ledger.Get(info,"total_token_usage") as Record;
                 var marker=string.Join("/",Fields.Select(k=>Ledger.Number(usage,k)+"."+Ledger.Number(cumulative,k)));
                 long? limit=Ledger.Number(info,"model_context_window");
@@ -257,6 +268,7 @@ namespace CodexUsageMonitor
                 if(number.HasValue)row[Keys[i]]=number.Value;
             }
             Data.Add(row);
+            if(exact && response!=null && OnPairedUsage!=null)awaitingSnapshot=row;
         }
 
         internal void Append(string path,HistoryThread item,long end,string decoder)

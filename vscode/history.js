@@ -13,7 +13,17 @@ function keyFor(account,distro,scope){
         if(!account?.plan || !account.accountId || !account.userId)return null;
         parts=['windows',account.index,account.bin,account.accountId,account.userId,account.plan];
     }
-    return (distro?'meter.v2.':'meter.v3.')+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+    return (distro?'meter.v2.':'meter.v4.')+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+// Keep editor history and the original turn proofs. Old Windows quota samples
+// measured only editor rows, so they must not seed account-wide estimates.
+function saved(store,key){
+    if(!key)return;
+    const book=store.get(key);
+    if(book || !key.startsWith('meter.v4.'))return book;
+    const old=store.get(key.replace('meter.v4.','meter.v3.'));
+    if(old)return {days:old.days,turns:old.turns};
 }
 
 // Persist only matched, non-reversible references, partitioned by Windows owner.
@@ -23,8 +33,26 @@ function retained(rows,now=Date.now()){
 }
 function turnsFor(store,account,found){
     const key=keyFor(account);
-    const prior=key?retained(store.get(key)?.turns):[];
+    const prior=retained(saved(store,key)?.turns);
     return [...new Set([...found,...prior.map(r=>r.ref)])].slice(0,8192);
+}
+
+// Remember only pairs observed together in authenticated online reads. Weekly
+// estimates can then retain earlier verified 5h periods after a restart.
+function pairs(rows,now=Date.now()){
+    const unique=new Map();
+    for(const row of Array.isArray(rows)?rows:[]){
+        const {short,week}=row || {};
+        if(![short,week].every(Number.isSafeInteger) || week*1000<=now || week*1000>now+7*DAY ||
+            short*1000>now+300*60000 || short<=week-7*86400)continue;
+        unique.set(short+'-'+week,{short,week});
+    }
+    return [...unique.values()].slice(-64);
+}
+function windowsQuota(store,account){
+    const quota=account.quota;
+    if(!quota)return quota;
+    return {...quota,previous:pairs(saved(store,keyFor(account))?.pairs)};
 }
 
 // Only persist numeric totals. In particular, never serialize an RPC response or a session.
@@ -35,7 +63,16 @@ function point(row,now){
         !Number.isFinite(remaining) || remaining<0 || remaining>100 || !Number.isSafeInteger(reset) ||
         !(reset===0 && remaining===100 || reset>at && reset-at<=minutes*60000))return;
     const valid=Number.isFinite(spent) && spent>0 && Number.isSafeInteger(priced) && priced>0;
+    const {inferred,inferredUsd}=row;
+    const included=valid && Number.isSafeInteger(inferred) && inferred>0 && inferred<=priced &&
+        Number.isFinite(inferredUsd) && inferredUsd>=0 && inferredUsd<=spent;
+    const {restored,restoredUsd}=row;
+    const recovered=valid && minutes===10080 && Number.isSafeInteger(restored) && restored>0 &&
+        restored<=priced-(included?inferred:0) && Number.isFinite(restoredUsd) && restoredUsd>0 &&
+        restoredUsd+(included?inferredUsd:0)<=spent+1e-8;
     return {minutes,reset,at,remaining,spent:valid?spent:null,priced:valid?priced:0,
+        ...(included?{inferred,inferredUsd}:{}),
+        ...(recovered?{restored,restoredUsd}:{}),
         missing:Number.isSafeInteger(missing) && missing>0?missing:0};
 }
 const capacity=s=>s.spent*100/(100-s.remaining);
@@ -51,7 +88,7 @@ function median(values){
 function references(snapshot,cycles,now){
     // Only use finished, non-overlapping windows. A changed reset can end a cycle early.
     const end=snapshot.reset?Math.min(now,snapshot.reset-snapshot.minutes*60000+60000):now;
-    const candidates=cycles.filter(s=>s.minutes===snapshot.minutes && s.reset<=end &&
+    const candidates=cycles.filter(s=>!s.inferred && !s.restored && s.minutes===snapshot.minutes && s.reset<=end &&
         s.remaining<=90 && coverage(s)>=0.8 && s.priced>=(s.minutes===300?5:30))
         .sort((a,b)=>b.at-a.at).slice(0,9);
     if(candidates.length<2)return candidates;
@@ -70,14 +107,38 @@ function estimate(snapshot,cycles,now,fromCache){
     const method=total==null?'样本不足':direct?'当期估算':'历史估算';
     const historyCount=past.length;
     const ratio=coverage(snapshot);
-    const confidence=total==null?'不足':!fresh || !direct || used<5 || ratio<0.8?'低':
+    const confidence=total==null?'不足':!fresh || !direct || used<5 || ratio<0.8 || snapshot.inferred || snapshot.restored?'低':
         used>=20 && ratio>=0.95 && snapshot.priced>=30?'较高':'中';
-    const label=(!fresh?'上次记录 · ':'')+method;
+    const label=(!fresh?'上次记录 · ':'')+method+(snapshot.inferred?' · 含续聊推断':'')+(snapshot.restored?' · 含已核对汇总':'');
     return {...snapshot,fresh,expired,fromCache,method,label,historyCount,confidence,coverage:ratio,
         historyAt:historyCount?Math.max(...past.map(s=>s.at)):null,
         partial:!!snapshot.missing || (historyCount>0 && past.some(s=>s.missing)),
         capacity:total,spent:expired?null:snapshot.spent,
         left:total==null || expired?null:total*remaining/100};
+}
+
+// Use a completed short sample only when the bridge found zero priced
+// creator-matched rows for that segment. The inferred portion is always
+// recomputed from evidence. Never add either a whole period or an old week.
+function restoreClosed(week,raw,old,now){
+    if(!week || week.minutes!==10080 || !raw.online || !raw.fresh || now-week.at>FRESH ||
+        !Array.isArray(raw.closed) || !Array.isArray(old?.cycles) || !week.inferred)return;
+    const pairsSeen=pairs(old.pairs,now);
+    const duration=300*60000;
+    let through=week.reset-7*DAY,restored=0,restoredUsd=0;
+    for(const part of [...raw.closed].sort((a,b)=>a.reset-b.reset)){
+        if(!Number.isSafeInteger(part.reset) || part.reset-duration<through || part.reset>week.at ||
+            !pairsSeen.some(p=>p.week*1000===week.reset && p.short*1000===part.reset))continue;
+        const past=point(old.cycles.find(c=>c?.minutes===300 && c.reset===part.reset),now);
+        // In v4 a positive inference proves both windows were read online.
+        if(!past?.inferred || past.remaining!==0 || past.priced<=past.inferred || past.spent<=past.inferredUsd ||
+            !(part.inferred>=past.inferred && part.inferred<=week.inferred && part.inferredUsd+1e-8>=past.inferredUsd &&
+                part.inferredUsd<=week.inferredUsd+1e-8))continue;
+        through=part.reset;
+        restored+=past.priced-past.inferred;
+        restoredUsd+=past.spent-past.inferredUsd;
+    }
+    if(restored)Object.assign(week,{restored,restoredUsd,priced:week.priced+restored,spent:week.spent+restoredUsd});
 }
 
 function calculate(result,old={},now=Date.now()){
@@ -95,8 +156,11 @@ function calculate(result,old={},now=Date.now()){
     for(const minutes of durations){
         const raw=result.windows.find(w=>w.minutes===minutes);
         const live=point(raw,now);
+        if(result.source==='vscode')restoreClosed(live,raw,old,now);
         const cache=point(old?.last?.[minutes],now);
-        const cached=cache && (!live || cache.at>live.at || (cache.at===live.at && cache.spent && !live.spent));
+        const authenticated=result.source==='vscode' && raw?.online && raw.fresh && live && now-live.at<=FRESH;
+        const cached=cache && (!live || (!authenticated && (cache.at>live.at ||
+            (cache.at===live.at && cache.spent && !live.spent))));
         const s=cached?cache:live;
         if(!s)continue;
         if(!cached && raw.fresh && now-s.at<=FRESH)remember(s);
@@ -135,9 +199,13 @@ function enrich(result,store,account,distro,onFailure){
     const key=keyFor(account,distro,result.historyScope);
     delete result.historyScope;
     if(key || account || result.source==='wsl'){
-        const old=key?store.get(key):undefined;
+        const old=saved(store,key);
         const {windows,book}=calculate(result,old);
         if(account && !distro){
+            const observed=windows.filter(w=>w.online && w.fresh && w.reset>0);
+            const pair=observed.length===2 && observed[0].at===observed[1].at?
+                [{short:observed[0].reset/1000,week:observed[1].reset/1000}]:[];
+            book.pairs=pairs([...pairs(old?.pairs),...pair]);
             const refs=new Map();
             for(const r of [...retained(old?.turns),...retained(result.matchedTurns)])
                 refs.set(r.ref,Math.max(refs.get(r.ref)||0,r.at));
@@ -153,4 +221,4 @@ function enrich(result,store,account,distro,onFailure){
     delete result.matchedTurns;
     delete result.daily;
 }
-module.exports={enrich,calculate,keyFor,turnsFor};
+module.exports={enrich,calculate,keyFor,turnsFor,windowsQuota};

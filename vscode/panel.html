@@ -103,6 +103,8 @@ function quota(w){
   box.append(row(el('span','已用 '+used+'% · 已计价 '+w.priced+'/'+(w.priced+w.missing)+' 次'+coverage,'muted'),
                  el('span',w.reset?date(w.reset)+' 重置':'等待首次使用','muted')));
   const hints=[];
+  if(w.inferred)hints.push('本期含 '+w.inferred+' 次续聊推断，约 '+usd(w.inferredUsd)+'，仅计入额度估算');
+  if(w.restored)hints.push('原始明细缺失，已从本周结束的 5 小时周期补回 '+w.restored+' 次已核对费用，约 '+usd(w.restoredUsd));
   if(w.capacity==null)hints.push(pct===100?'等待额度百分比变化':'缺少同期已计价费用');
   else if(w.historyCount)hints.push('总额和剩余参考历史周期，本期费用仅统计本地记录');
   else if(used<5)hints.push('消耗较少，百分比取整对估算影响较大');
@@ -135,7 +137,7 @@ function render(){
    (ide && d.periods[range].recovered?' · 含跨端续聊 '+d.periods[range].recovered+' 次':'');
  $('poll').textContent=d.account?(d.updating?'正在查询 Codex 额度…':d.quotaFailed?'在线查询失败，仅显示可核实的记录':
    d.quotaSeconds?'每 '+d.quotaSeconds/60+' 分钟查询 · 点击刷新可立即更新':'手动查询'):'本机计量';
- $('notes').textContent=d.account?'额度比例属于整个账户。当期估算按'+(ide?'本机 VS Code':'本发行版')+'当前账户全部工作区的同期已计价费用除以已用比例计算。当期样本不足时参考同一套餐的历史周期中位数。其他设备的消耗、缺价和百分比取整都会影响金额。两个周期不可相加。统计时间为 UTC+08。':localNotes;
+ $('notes').textContent=d.account?'额度比例属于整个账户。当期估算按'+(ide?'Windows 本机各客户端可核对的同期费用':'本发行版当前账户全部工作区的同期已计价费用')+'除以已用比例计算。'+(ide?'续聊推断须同时匹配 VS Code 轮次、逐次用量及两个在线重置时间，仅用于额度估算。':'')+'当期样本不足时参考同一套餐的历史周期中位数。其他设备的消耗、缺价和百分比取整都会影响金额。两个周期不可相加。统计时间为 UTC+08。':localNotes;
  $('history').hidden=!d.ledger?.length;
  table('ledger',['日期','Token','已计价 / 请求','API 估值'],(d.ledger||[]).map(r=>[
     new Date(r.day*86400000).toISOString().slice(0,10),num(r.tokens),r.priced+' / '+r.count,usd(r.usd)]));

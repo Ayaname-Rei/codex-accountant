@@ -67,6 +67,110 @@ namespace CodexUsageMonitor
             var childRows=Part(read(new EditorBridge(null,root,owner,user),new[]{other}),"periods",2);
             Assert((int)childRows["count"]==1 && (int)childRows["priced"]==0 && childRows["usd"]==null,"matched child, no invented charge");
             Console.WriteLine("PASS verified cross-client turns, replay, sessions, users, quota windows and child reviews");
+            QuotaAttribution(root,file,foreign,exact,proof,other,now);
+        }
+        static void QuotaAttribution(string root,string file,string meta,string exact,string proof,string wrong,DateTimeOffset now)
+        {
+            const string owner="PRIVATE-account",user="PRIVATE-user";
+            var changed=meta.Replace(owner,"PRIVATE-old").Replace(user,"PRIVATE-previous");
+            var usage=new {input_tokens=12000,cached_input_tokens=4000,output_tokens=1000};
+            long shortReset=now.AddHours(3).ToUnixTimeSeconds(),weekReset=now.AddDays(4).ToUnixTimeSeconds();
+            var online=new Record{{"at",now.ToUnixTimeMilliseconds()},
+                {"primary",new Record{{"windowDurationMins",300},{"usedPercent",20},{"resetsAt",shortReset}}},
+                {"secondary",new Record{{"windowDurationMins",10080},{"usedPercent",4},{"resetsAt",weekReset}}}};
+            var paired=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-1).ToString("o"),type="event_msg",payload=new {
+                type="token_count",info=new {last_token_usage=usage},rate_limits=new {limit_id="codex",plan_type="plus",
+                primary=new {used_percent=19,window_minutes=300,resets_at=shortReset},
+                secondary=new {used_percent=3,window_minutes=10080,resets_at=weekReset}}}});
+            Func<EditorBridge,string,Record> read=(meter,key)=>(Record)Ledger.Json.DeserializeObject(
+                Ledger.Json.Serialize(meter.Read(new[]{@"D:\other"},now,online,new[]{key})));
+            Func<EditorBridge> meterFor=()=>new EditorBridge(null,root,owner,user,"plus");
+            File.WriteAllLines(file,new[]{changed,exact});
+            var reader=meterFor();
+            Assert(Part(read(reader,proof),"windows")["spent"]==null,"no inference without usage");
+            File.AppendAllLines(file,new[]{paired,exact,paired});
+            var report=read(reader,proof);
+            Assert((int)Part(report,"periods",2)["count"]==0 && ((object[])report["daily"]).Length==0 &&
+                ((object[])report["prior"]).Length==0 && ((object[])report["matchedTurns"]).Length==1,"no inferred ledger rows");
+            Assert(!Ledger.Json.Serialize(report).Contains("PRIVATE") && !Ledger.Json.Serialize(report).Contains("resp-id"),"private quota evidence");
+            foreach(int i in new[]{0,1})
+            {
+                var slot=Part(report,"windows",i);
+                Assert((int)slot["priced"]==1 && (int)slot["inferred"]==1 && Convert.ToDecimal(slot["inferredUsd"])==.2112m &&
+                    Convert.ToDecimal(slot["capacity"])==(i==0?1.056m:5.28m),"online pair, both estimates, response dedup");
+            }
+            Assert(Part(read(reader,wrong),"windows")["spent"]==null,"requires exact editor turn every refresh");
+            Assert(((object[])Snapshot(reader,now)["windows"]).Length==0,"no online evidence, no other owner snapshot");
+            foreach(var bad in new[]{paired.Replace("12000","12001"),paired.Replace("plus","other"),
+                paired.Replace("codex","other"),paired.Replace("10080","10081"),
+                paired.Replace(shortReset.ToString(),(shortReset+32).ToString()),
+                paired.Replace(weekReset.ToString(),(weekReset+1).ToString()),
+                paired.Replace("\"used_percent\":19","\"used_percent\":21"),
+                paired.Replace("\"info\"","\"user_id\":\"different\",\"info\""),
+                paired.Replace("\"info\"","\"turn_id\":\"another\",\"info\"")})
+            {
+                File.WriteAllLines(file,new[]{changed,exact,bad});
+                var invalid=read(meterFor(),proof);
+                Assert(Part(invalid,"windows")["spent"]==null && Part(invalid,"windows",1)["spent"]==null,"reject partial or conflicting evidence");
+            }
+            foreach(var bad in new[]{exact.Replace("current","previous"),exact.Replace("\"usage\"","\"account_id\":\"other\",\"usage\""),
+                exact.Replace("\"response_id\"","\"invalid\""),exact.Replace("gpt-6.3-astra","codex-auto-review")})
+            {
+                File.WriteAllLines(file,new[]{changed,bad,paired});
+                Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"requires non-conflicting priced response");
+            }
+            File.WriteAllLines(file,new[]{meta,exact,paired});
+            var otherClient=read(meterFor(),wrong);
+            Assert((int)Part(otherClient,"windows")["inferred"]==0 && (int)Part(otherClient,"windows")["priced"]==1 &&
+                ((object[])otherClient["daily"]).Length==0,"same-account local costs affect quota only");
+            File.WriteAllLines(file,new[]{changed,exact,paired});
+            var current=online["primary"];
+            online.Remove("primary");
+            Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"both online slots required");
+            online["primary"]=current;
+            online["at"]=now.AddMinutes(-6).ToUnixTimeMilliseconds();
+            Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"stale online sample");
+            online["at"]=now.ToUnixTimeMilliseconds();
+            var adjacent=paired.Replace(shortReset.ToString(),(shortReset+1).ToString());
+            File.WriteAllLines(file,new[]{changed,exact,paired,exact.Replace("resp-id","another"),adjacent});
+            Assert((int)Part(read(meterFor(),proof),"windows")["priced"]==1,"unobserved one-second difference is not proof");
+            online["previous"]=new object[]{new Record{{"short",shortReset+1},{"week",weekReset}}};
+            var driftReader=meterFor();
+            var both=read(driftReader,proof);
+            foreach(int i in new[]{0,1})
+                Assert((int)Part(both,"windows",i)["inferred"]==2 && Convert.ToDecimal(Part(both,"windows",i)["spent"])==.4224m,
+                    "two online reset variants counted once each");
+            ((Record)online["primary"])["resetsAt"]=shortReset+1;
+            online["previous"]=new object[]{new Record{{"short",shortReset},{"week",weekReset}}};
+            Assert((int)Part(read(driftReader,proof),"windows")["priced"]==2,"reversed online reset oscillation");
+            ((Record)online["primary"])["resetsAt"]=shortReset;
+            online["previous"]=new object[]{new Record{{"short",shortReset+1},{"week",weekReset+1}},
+                new Record{{"short",shortReset+32},{"week",weekReset}}};
+            Assert((int)Part(read(driftReader,proof),"windows")["priced"]==1,"never splice two observed pairs");
+            File.WriteAllLines(file,new[]{changed,exact,paired.Replace(shortReset.ToString(),(shortReset+32).ToString())});
+            Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"nearby independent reset excluded even if known");
+            File.WriteAllLines(file,new[]{changed,exact,adjacent.Replace(weekReset.ToString(),(weekReset+1).ToString())});
+            Assert((int)Part(read(meterFor(),proof),"windows",1)["priced"]==1,"joint oscillation requires observed pair");
+            online.Remove("previous");
+            var slow=exact.Replace(now.AddSeconds(-5).ToString("o"),now.AddMinutes(-30).ToString("o"));
+            File.WriteAllLines(file,new[]{changed,slow,paired});
+            Assert((int)Part(read(meterFor(),proof),"windows",1)["inferred"]==1,"adjacent delayed token_count with exact usage");
+            var nextTurn=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-2).ToString("o"),type="turn_context",payload=new {turn_id="next"}});
+            File.WriteAllLines(file,new[]{changed,slow,nextTurn,paired});
+            Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"never pair across turn boundary");
+            var pastShort=shortReset-5*3600;
+            File.WriteAllLines(file,new[]{changed,exact.Replace(now.AddSeconds(-5).ToString("o"),now.AddHours(-3).AddSeconds(-5).ToString("o")),
+                paired.Replace(now.AddSeconds(-1).ToString("o"),now.AddHours(-3).AddSeconds(-1).ToString("o")).Replace(shortReset.ToString(),pastShort.ToString())});
+            Assert(Part(read(meterFor(),proof),"windows",1)["spent"]==null,"no previously authenticated pair");
+            online["previous"]=new object[]{new Record{{"short",pastShort},{"week",weekReset}}};
+            var later=read(meterFor(),proof);
+            Assert(Part(later,"windows")["spent"]==null && (int)Part(later,"windows",1)["inferred"]==1,"earlier online pair only in week");
+            Assert((int)Part(Part(later,"windows",1),"closed")["inferred"]==1,"report recomputed portion of closed period");
+            File.WriteAllLines(file,new[]{meta,exact.Replace(now.AddSeconds(-5).ToString("o"),now.AddHours(-3).AddSeconds(-5).ToString("o")),
+                paired.Replace(now.AddSeconds(-1).ToString("o"),now.AddHours(-3).AddSeconds(-1).ToString("o")).Replace(shortReset.ToString(),pastShort.ToString())});
+            Assert(((object[])Part(read(meterFor(),proof),"windows",1)["closed"]).Length==0,"no restoration over live creator records");
+            Console.WriteLine("PASS authenticated 1s drift, 32s isolation, delayed snapshots, turn boundaries and closed segments");
+            Console.WriteLine("PASS quota-only attribution, exact reset pairs, incremental reads, identity conflicts and weekly continuity");
         }
         static void Accounts(string root,string data,string file,string id,string project,string call,string limits,DateTimeOffset now)
         {

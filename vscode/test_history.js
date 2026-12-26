@@ -1,10 +1,10 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {calculate,keyFor,enrich,turnsFor}=require('./history');
+const {calculate,keyFor,enrich,turnsFor,windowsQuota}=require('./history');
 const now=1797300000000, hour=3600000, day=hour*24;
 const owner={accountId:'secret-account',userId:'secret-user',plan:'plus',bin:'secret-program',index:'secret-dir'};
 const key=keyFor(owner);
-assert.match(key,/^meter\.v3\./);
+assert.match(key,/^meter\.v4\./);
 for(const field of Object.keys(owner))assert.notEqual(key,keyFor({...owner,[field]:'other'}));
 assert.equal(keyFor({...owner,plan:''}),null);
 const scope='a'.repeat(64);
@@ -14,6 +14,22 @@ assert.notEqual(keyFor(null,'Demo',scope),keyFor(null,'Demo','b'.repeat(64)));
 assert.equal(keyFor(null,'Demo',null),null);
 
 const row={minutes:300,at:now,reset:now+3*hour,remaining:75,priced:0,spent:null,missing:0,fresh:true};
+// Account totals and the visible project can differ. Refresh replaces the sample.
+for(const minutes of [300,10080]){
+    const win={...row,minutes,reset:now+hour,spent:12,priced:8,missing:1};
+    const first=calculate({windows:[win],periods:[{usd:3}]},{},now);
+    const w=first.windows[0];
+    assert.equal(w.spent,12);
+    assert.equal(w.capacity,48);
+    assert.equal(w.left,36);
+    assert.equal(w.coverage,8/9);
+    const update={...win,at:now+1000,remaining:50,spent:24,priced:16};
+    const second=calculate({windows:[update],periods:[{usd:3}]},first.book,now+1000);
+    assert.equal(second.windows[0].capacity,48);
+    assert.equal(second.windows[0].left,24);
+    assert.deepEqual(second.book.cycles, [second.book.last[minutes]]);
+    assert.equal(second.book.cycles[0].spent,24);
+}
 const earlier=(days,cost)=>({...row,at:now-days*day,reset:row.reset-days*day,spent:cost,priced:5});
 const weekly={...earlier(8,100),minutes:10080,priced:35};
 const prior=[earlier(1,10),earlier(2,9),earlier(3,5000),earlier(4,11),earlier(1,10),weekly];
@@ -126,6 +142,58 @@ try{
     assert.equal(wslA.ledger[0].tokens,9999);
     assert.equal(wslA.windows.length,1);
     assert.equal(wslB.windows.length+wslB.ledger.length,0);
+    const migrated=new Map([[key.replace('meter.v4.','meter.v3.'),{...initial.book,turns:[{ref,at:now}]}]]);
+    const local={get:k=>migrated.get(k),async update(k,v){migrated.set(k,structuredClone(v));}};
+    const noLive={windows:[],source:'vscode'};
+    enrich(noLive,local,owner);
+    assert.deepEqual(turnsFor(local,owner,[]),[ref]);
+    assert.equal(noLive.ledger[0].tokens,200);
+    assert.equal(noLive.windows.length,0);
+    const matched={...row,online:true,inferred:4,inferredUsd:7,priced:36,spent:12};
+    const pair={source:'vscode',windows:[matched,{...matched,minutes:10080,reset:now+4*day}]};
+    enrich(pair,local,owner);
+    assert.equal(pair.windows[0].capacity,48);
+    assert.equal(pair.windows[1].confidence,'低');
+    assert.match(pair.windows[0].label,/续聊推断/);
+    const onlineOwner={...owner,quota:{at:now}};
+    assert.deepEqual(windowsQuota(local,onlineOwner).previous,[{short:row.reset/1000,week:(now+4*day)/1000}]);
+    for(const field of ['accountId','userId','plan','index','bin'])
+        assert.deepEqual(windowsQuota(local,{...onlineOwner,[field]:'other'}).previous,[]);
+    const afterRestart={source:'vscode',windows:[]};
+    enrich(afterRestart,local,owner);
+    assert.equal(afterRestart.windows[0].inferredUsd,7);
+    assert.ok(!afterRestart.windows[0].fresh);
+    const withoutLive={windows:[{...row,at:now+day,reset:now+day+hour}]};
+    assert.equal(calculate(withoutLive,migrated.get(key),now+day).windows[0].capacity,null);
+    const staleLocal={last:{300:{...row,spent:100,priced:20,at:now+500}}};
+    assert.equal(calculate({source:'vscode',windows:[matched]},staleLocal,now+1000).windows[0].spent,12);
+    // Synthetic example: the prior short period had 3 direct calls worth $4.25
+    // and 8 inferred calls. The latter are already covered in this week's data.
+    const ended={...matched,reset:now-3*hour,at:now-4*hour,remaining:0,spent:16.75,
+        priced:11,inferred:8,inferredUsd:12.50};
+    const closed={reset:ended.reset,inferred:9,inferredUsd:13.50};
+    const weekNow={...matched,minutes:10080,reset:now+5*day,remaining:75,priced:15,spent:20.75,
+        inferred:15,inferredUsd:20.75,closed:[closed,closed]};
+    const savedCycle={cycles:[ended],pairs:[{short:ended.reset/1000,week:weekNow.reset/1000}]};
+    const apply=(changes={},book=savedCycle)=>calculate({source:'vscode',windows:[{...weekNow,...changes}]},book,now);
+    const merged=apply();
+    const weeklyValue=report=>report.windows.find(w=>w.minutes===10080);
+    const restored=weeklyValue(merged);
+    assert.equal(restored.restored,3);
+    assert.equal(restored.restoredUsd,4.25);
+    assert.equal(restored.priced,18);
+    assert.equal(restored.spent,25);
+    assert.equal(restored.capacity,100);
+    assert.equal(weeklyValue(apply({},{...merged.book,pairs:savedCycle.pairs})).spent,restored.spent);
+    for(const changes of [{closed:[]},{online:false},{fresh:false},{reset:weekNow.reset+1000},
+        {closed:[{...closed,inferred:7}]},{closed:[{...closed,inferredUsd:12}]}])
+        assert.equal(weeklyValue(apply(changes)).spent,weekNow.spent);
+    for(const book of [{...savedCycle,pairs:[]},{...savedCycle,cycles:[{...ended,remaining:1}]}])
+        assert.equal(weeklyValue(apply({},book)).spent,weekNow.spent);
+    console.log('PASS closed 5h restoration is bounded, week-specific, idempotent and never adds inferred fees twice');
+    Date.now=()=>now+5*day;
+    assert.deepEqual(windowsQuota(local,onlineOwner).previous,[]);
+    console.log('PASS Windows quota migration, inference labels, online pairing, isolation and expiration');
     console.log('PASS restart with separate Windows, Ubuntu and Debian ledgers and quotas');
 }finally{Date.now=()=>realNow;}
 console.log('PASS independent history: backfill, median, recalibration, reset, persistence, offline, redaction and scope isolation');

@@ -1,7 +1,7 @@
 {
   "name": "codex-accountant",
   "displayName": "Codex 用量监控 · Codex Accountant",
-  "version": "0.4.3",
+  "version": "0.4.5",
   "description": "在状态栏查看 Codex Token、API 估值与剩余额度，按工作区分析本机用量。",
   "publisher": "ayaname-rei",
   "license": "MIT",
