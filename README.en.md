@@ -12,7 +12,7 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 [Download the VS Code extension](https://github.com/Ayaname-Rei/codex-accountant/releases?q=vscode-v) or build the [Windows x64 extension](vscode/README.md) from source with PowerShell 7, Node.js 20+ and Python 3.9+ using `./vscode/Package.ps1`. Reload VS Code after upgrading.
 
-Version 0.4.6 fixes a Windows issue that dropped earlier five-hour periods from weekly estimates after long idle gaps. Five-hour and weekly percentages come from the account. The extension estimates their API value from local usage. The panel identifies inferred costs for resumed turns, verified totals recovered from completed periods and automated reviews without a price. Workspace totals and the daily ledger keep their original account scope.
+Version 0.4.7 addresses missed Windows requests when a reset time shifts by one second between verified responses or a usage snapshot arrives after a five-hour reset. Five-hour and weekly percentages come from the account. The extension estimates their API value from local usage. Both cards show inferred costs, unverified responses and automated reviews without a price. Workspace totals and the daily ledger keep their original account scope.
 
 Windows uses the official Codex extension's login and checks both account and user. Remote - WSL windows use Python 3 to meter the current account separately inside the distribution. Both account modes pause in restricted windows. Set `codexAccountant.quotaRefreshSeconds` to `0` to switch from two-minute quota checks to manual checks.
 

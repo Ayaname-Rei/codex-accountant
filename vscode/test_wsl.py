@@ -90,6 +90,22 @@ def fork_cases():
 # Simulate Linux paths and process inputs even when the package is built on Windows.
 fake_os = SimpleNamespace(path=posixpath, getenv=lambda key: "Demo", environ={"CODEX_HOME": "synthetic"})
 namespace = meter.report.__globals__
+def price_edges():
+    def price(rate, cached=0, writes=0, long_context=False, inp=1000):
+        table = dict(prices, models={'demo': {'standard': rate, 'long_context': long_context}})
+        return meter.cost(table, 'demo', 'default', inp, cached, writes, 100)
+    rate = dict(input=1, output=2)
+    assert price(rate) == 1.2
+    assert price(rate, cached=400) is None
+    assert price(rate, writes=100) is None
+    assert price(dict(rate, cached_input=0, cache_write=0), cached=400, writes=100) == .7
+    assert price(rate, long_context=True, inp=272001) is None
+    assert price(rate, long_context=True, inp=272000) == 272.2
+    assert price(dict(rate, long=dict(input=2, output=3)), long_context=True, inp=272001) == 544.302
+    assert meter.usage_row(dict(input_tokens=1000, output_tokens=100), now, '/demo', 'demo', None, prices)['usd'] is None
+    print("PASS WSL pricing: missing cache and long-context rates, zero rates and threshold")
+
+price_edges()
 with patch.object(PurePosixPath, 'resolve', lambda p: p, create=True):
     assert not meter.separate_home(PurePosixPath('/mnt/d/shared'))
     assert meter.separate_home(PurePosixPath('/home/example/.codex'))
@@ -111,6 +127,16 @@ with patch.dict(namespace, os=fake_os):
         short, week = result["windows"]
         assert short["capacity"] == 8 and short["left"] == 6 and short["spent"] == 2
         assert week["capacity"] == 20 and week["left"] == 18 and week["online"]
+        latest = meter.report(home, prices, [], now, {300: (now-500, now+3600000, 13)}, owner)
+        assert latest['windows'][0]['online'] and latest['windows'][0]['remaining'] == 87
+        stale = meter.report(home, prices, [], now, {300: (now-300001, now+3600000, 13)}, owner)
+        assert not stale['windows'][0]['online'] and stale['windows'][0]['remaining'] == 75
+        expired = meter.report(home, prices, [], now, {300: (now-500, now-100, 13)}, owner)
+        assert not expired['windows'][0]['online']
+        calls.append(dict(calls[0], at=now+1000))
+        filtered = meter.report(home, prices, [], now, live, owner)
+        assert filtered['periods'][0]['count'] == 2 and filtered['daily'][0]['count'] == 2
+        calls.pop()
         assert meter.report(home, prices, [], now, live, ("other", "user")).get("error")
         assert not meter.quota(calls, 300, limits[300], now+300001)["fresh"]
         assert meter.quota(calls, 300, (now, now+60000, 0), now)["capacity"] is None

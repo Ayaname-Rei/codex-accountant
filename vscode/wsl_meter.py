@@ -50,11 +50,14 @@ def cost(prices, model, tier, inp, cached, writes, out):
     rate = rates.get(tier or 'standard')
     if not rate or inp + out == 0:
         return None
-    if inp > prices['long_context_threshold'] and rate.get('long'):
-        rate = rate['long']
-    price = rate['input']
-    return ((inp - cached - writes) * price + cached * (rate.get('cached_input') or price)
-            + writes * (rate.get('cache_write') or price) + out * rate['output']) / prices['unit_tokens']
+    if inp > prices['long_context_threshold'] and rates.get('long_context'):
+        rate = rate.get('long')
+    # Match the Windows meter. A missing price is different from a zero price.
+    if (not rate or rate.get('input') is None or rate.get('output') is None
+            or (cached and rate.get('cached_input') is None) or (writes and rate.get('cache_write') is None)):
+        return None
+    return ((inp - cached - writes) * rate['input'] + cached * (rate.get('cached_input') or 0)
+            + writes * (rate.get('cache_write') or 0) + out * rate['output']) / prices['unit_tokens']
 
 
 def usage_row(usage, at, cwd, model, tier, prices):
@@ -66,8 +69,8 @@ def usage_row(usage, at, cwd, model, tier, prices):
         raise ValueError('invalid token count')
     if count == 0 or inp + out == 0 or cached + writes > inp:
         raise ValueError('invalid token split')
-    return dict(at=at, cwd=cwd, model=model, tokens=count, input=inp, cached=cached, output=out,
-                usd=cost(prices, model, tier, inp, cached, writes, out))
+    usd = cost(prices, model, tier, inp, cached, writes, out) if 'cached_input_tokens' in usage else None
+    return dict(at=at, cwd=cwd, model=model, tokens=count, input=inp, cached=cached, output=out, usd=usd)
 
 
 def parse_session(path, owner, prices):
@@ -328,6 +331,7 @@ def report(home, prices, folders, now, live=None, expected=None):
     today = (now + ZONE) // DAY * DAY - ZONE
     start = today - 29 * DAY
     calls, samples, gaps, unknown = records(home, owner, prices, start)
+    calls = [c for c in calls if c['at'] <= now]
     limits = {m: s for m, s in samples.items() if isinstance(m, int) and s[0] <= now}
     prior = []
     cycles = [(m[0], s) for m, s in samples.items() if isinstance(m, tuple) and s[0] <= now
@@ -339,14 +343,17 @@ def report(home, prices, folders, now, live=None, expected=None):
     # Account-wide quota always uses all projects, including when viewing one folder.
     online = set()
     for minutes, snapshot in (live or {}).items():
-        if minutes not in limits or snapshot[0] >= limits[minutes][0]:
+        at, reset, used = snapshot
+        if at > now or (reset and not reset - minutes*60000 <= at < reset):
+            continue
+        fresh = now - at <= 300000 and (reset > now or (not reset and used == 0))
+        if fresh or minutes not in limits or at >= limits[minutes][0]:
             limits[minutes] = snapshot
             online.add(minutes)
     windows = [quota(calls, m, limits[m], now, m in online) for m in sorted(limits)]
     grouped = {}
     for call in calls:
-        if call['at'] <= now:
-            grouped.setdefault((call['at'] + ZONE) // DAY, []).append(call)
+        grouped.setdefault((call['at'] + ZONE) // DAY, []).append(call)
     daily = [dict(day=day, **charges(group)) for day, group in grouped.items()]
     if folders:
         roots = {os.path.normpath(f) for f in folders}

@@ -167,6 +167,39 @@ try{
     assert.equal(calculate(withoutLive,migrated.get(key),now+day).windows[0].capacity,null);
     const staleLocal={last:{300:{...row,spent:100,priced:20,at:now+500}}};
     assert.equal(calculate({source:'vscode',windows:[matched]},staleLocal,now+1000).windows[0].spent,12);
+    const adjusted={...matched,drift:2,driftUsd:1.5,unverified:3,pending:1};
+    const adjustedWeek={...adjusted,minutes:10080,reset:now+4*day};
+    const confirmed=calculate({source:'vscode',windows:[adjusted,adjustedWeek]},undefined,now);
+    for(const s of confirmed.windows){
+        assert.equal(s.unverified,3);
+        assert.equal(s.pending,1);
+        assert.equal(s.drift,2);
+        assert.equal(s.driftUsd,1.5);
+        assert.equal(s.spent,12);
+        assert.equal(s.priced,36);
+        assert.equal(s.confidence,'低');
+    }
+    const localOnly={...row,at:now+1000,remaining:33,priced:5,spent:1,paired:false};
+    const weaker=calculate({source:'vscode',windows:[localOnly],prior:[localOnly]},confirmed.book,now+1000);
+    assert.equal(weaker.windows[0].remaining,75);
+    assert.equal(weaker.windows[0].spent,12);
+    assert.equal(weaker.book.cycles.find(s=>s.minutes===300).drift,2);
+    const partial=calculate({source:'vscode',windows:[{...localOnly,online:true}]},confirmed.book,now+1000);
+    assert.equal(partial.windows[0].remaining,33);
+    assert.equal(partial.windows[0].capacity,null);
+    assert.equal(partial.windows[0].incomplete,true);
+    assert.equal(partial.book.cycles.find(s=>s.minutes===300).spent,12);
+    const repeat=calculate({source:'vscode',windows:[{...adjusted,spent:null,priced:0,unavailable:true}]},confirmed.book,now);
+    assert.equal(repeat.windows[0].spent,12);
+    assert.equal(repeat.windows[0].fromCache,true);
+    const changedCycle=calculate({source:'vscode',windows:[{...localOnly,online:true,reset:now+4*hour}]},confirmed.book,now+1000);
+    assert.equal(changedCycle.windows[0].spent,1);
+    assert.equal(changedCycle.windows[0].capacity,100/67);
+    const updated=calculate({source:'vscode',windows:[{...localOnly,online:true,paired:true}]},confirmed.book,now+1000);
+    assert.equal(updated.windows[0].spent,1);
+    assert.equal(updated.windows[0].drift,undefined);
+    assert.equal(updated.book.cycles.find(s=>s.minutes===300).spent,1);
+    console.log('PASS authenticated snapshot priority, incomplete periods, unavailable index, drift subtotals and live corrections');
     // Synthetic example: the prior short period had 3 direct calls worth $4.25
     // and 8 inferred calls. The latter are already covered in this week's data.
     const ended={...matched,reset:now-3*hour,at:now-4*hour,remaining:0,spent:16.75,
@@ -221,6 +254,8 @@ try{
     assert.equal(total.inferredUsd,33.25);
     assert.equal(total.carried,8);
     assert.equal(total.carriedUsd,12.5);
+    assert.equal(weeklyValue(apply({unverified:10,closed:[{...audit,overlap:9}]},evicted)).unverified,2);
+    assert.equal(weeklyValue(apply({closed:[audit]},{cycles:[{...ended,drift:1,driftUsd:2}]})).spent,weekNow.spent);
     assert.equal(total.restored,3);
     assert.equal(total.confidence,'低');
     assert.equal(weeklyValue(apply({closed:[audit]},recovered.book)).spent,total.spent);

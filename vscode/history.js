@@ -60,7 +60,7 @@ function windowsQuota(store,account){
     // A v4 book may have lost its pairs while idle. Ask the bridge to
     // corroborate old totals, never treat these timestamps as online pairs.
     const ended=(Array.isArray(old?.cycles)?old.cycles:[]).map(c=>point(c,quota.at))
-        .filter(c=>c?.minutes===300 && c.inferred && c.remaining===0 &&
+        .filter(c=>c?.minutes===300 && c.inferred && !c.drift && c.remaining===0 &&
             c.reset<=quota.at && c.reset>quota.at-7*DAY)
         .slice(0,34).map(({reset,at})=>({reset,at}));
     return {...quota,previous,ended};
@@ -69,7 +69,7 @@ function windowsQuota(store,account){
 // Only persist numeric totals. In particular, never serialize an RPC response or a session.
 function point(row,now){
     if(!row)return;
-    const {minutes,reset,at,remaining,spent,priced,missing,reviews,unverified}=row;
+    const {minutes,reset,at,remaining,spent,priced,missing,reviews,unverified,pending}=row;
     if(!durations.includes(minutes) || !Number.isSafeInteger(at) || at>now || at<now-AGE ||
         !Number.isFinite(remaining) || remaining<0 || remaining>100 || !Number.isSafeInteger(reset) ||
         !(reset===0 && remaining===100 || reset>at && reset-at<=minutes*60000))return;
@@ -77,6 +77,9 @@ function point(row,now){
     const {inferred,inferredUsd}=row;
     const included=valid && Number.isSafeInteger(inferred) && inferred>0 && inferred<=priced &&
         Number.isFinite(inferredUsd) && inferredUsd>=0 && inferredUsd<=spent;
+    const {drift,driftUsd}=row;
+    const bounded=included && Number.isSafeInteger(drift) && drift>0 && drift<=inferred &&
+        Number.isFinite(driftUsd) && driftUsd>=0 && driftUsd<=inferredUsd;
     const {carried,carriedUsd}=row;
     const fromClosed=included && minutes===10080 && Number.isSafeInteger(carried) && carried>0 && carried<=inferred &&
         Number.isFinite(carriedUsd) && carriedUsd>0 && carriedUsd<=inferredUsd;
@@ -85,11 +88,15 @@ function point(row,now){
         restored<=priced-(included?inferred:0) && Number.isFinite(restoredUsd) && restoredUsd>0 &&
         restoredUsd+(included?inferredUsd:0)<=spent+1e-8;
     return {minutes,reset,at,remaining,spent:valid?spent:null,priced:valid?priced:0,
+        ...(row.verified===true?{verified:true}:{}),
+        ...(row.incomplete===true?{incomplete:true}:{}),
         ...(included?{inferred,inferredUsd}:{}),
+        ...(bounded?{drift,driftUsd}:{}),
         ...(fromClosed?{carried,carriedUsd}:{}),
         ...(recovered?{restored,restoredUsd}:{}),
         ...(Number.isSafeInteger(reviews) && reviews>0 && reviews<=missing?{reviews}:{}),
-        ...(minutes===300 && included && Number.isSafeInteger(unverified) && unverified>0?{unverified}:{}),
+        ...(included && Number.isSafeInteger(unverified) && unverified>0?{unverified}:{}),
+        ...(included && Number.isSafeInteger(unverified) && Number.isSafeInteger(pending) && pending>0 && pending<=unverified?{pending}:{}),
         missing:Number.isSafeInteger(missing) && missing>0?missing:0};
 }
 const capacity=s=>s.spent*100/(100-s.remaining);
@@ -118,18 +125,19 @@ function estimate(snapshot,cycles,now,fromCache){
     const expired=reset>0 && reset<=now;
     const fresh=!expired && now-at<=FRESH && !fromCache;
     const used=100-remaining;
-    const direct=used>0 && snapshot.spent!=null && Number.isFinite(capacity(snapshot));
+    const direct=!snapshot.incomplete && used>0 && snapshot.spent!=null && Number.isFinite(capacity(snapshot));
     const past=direct?[]:references(snapshot,cycles,now);
     const total=direct?capacity(snapshot):median(past.map(capacity));
     const method=total==null?'样本不足':direct?'当期估算':'历史估算';
     const historyCount=past.length;
+    const historyMissing=past.some(s=>s.missing);
     const ratio=coverage(snapshot);
     const confidence=total==null?'不足':!fresh || !direct || used<5 || ratio<0.8 || snapshot.inferred || snapshot.restored?'低':
         used>=20 && ratio>=0.95 && snapshot.priced>=30?'较高':'中';
     const label=(!fresh?'上次记录 · ':'')+method+(snapshot.inferred?' · 含续聊推断':'')+(snapshot.restored || snapshot.carried?' · 含已核对汇总':'');
     return {...snapshot,fresh,expired,fromCache,method,label,historyCount,confidence,coverage:ratio,
         historyAt:historyCount?Math.max(...past.map(s=>s.at)):null,
-        partial:!!snapshot.missing || !!snapshot.unverified || (historyCount>0 && past.some(s=>s.missing)),
+        historyMissing,partial:!!snapshot.incomplete || !!snapshot.missing || !!snapshot.unverified || historyMissing,
         capacity:total,spent:expired?null:snapshot.spent,
         left:total==null || expired?null:total*remaining/100};
 }
@@ -148,11 +156,15 @@ function restoreClosed(week,raw,old,now){
         // In v4 a positive inference proves both windows were read online.
         if(!past?.inferred || past.remaining!==0 || past.inferredUsd<=0)continue;
         const seen=pairsSeen.some(p=>p.week*1000===week.reset && p.short*1000===part.reset);
-        if(!seen && part.inferred===0 && part.inferredUsd===0 && part.checkedAt===past.at &&
+        if(!seen && !past.drift && part.inferred===0 && part.inferredUsd===0 && part.checkedAt===past.at &&
             part.checkedWeek===week.reset && Number.isSafeInteger(part.checked) && part.checked>=past.inferred &&
             Number.isFinite(part.checkedUsd) && part.checkedUsd+1e-8>=past.inferredUsd){
             carried+=past.inferred;
             carriedUsd+=past.inferredUsd;
+            if(week.unverified && Number.isSafeInteger(part.overlap) && part.overlap>0 && part.overlap<=part.checked){
+                week.unverified-=Math.min(week.unverified-(week.pending||0),part.overlap,past.inferred);
+                if(!week.unverified)delete week.unverified;
+            }
         }else if(!seen || !week.inferred || !(part.inferred>=past.inferred && part.inferred<=week.inferred &&
             part.inferredUsd+1e-8>=past.inferredUsd && part.inferredUsd<=week.inferredUsd+1e-8))continue;
         through=part.reset;
@@ -172,12 +184,16 @@ function restoreClosed(week,raw,old,now){
 
 function calculate(result,old={},now=Date.now()){
     const byCycle=[];
+    const windowsAccount=result.source==='vscode';
+    const verified=s=>windowsAccount && !!(s?.verified || s?.inferred || s?.restored);
     function remember(raw){
         const s=point(raw,now);
-        if(!s?.spent || s.remaining>=100 || !Number.isFinite(capacity(s)))return;
+        if(!s?.spent || s.incomplete || s.remaining>=100 || !Number.isFinite(capacity(s)))return;
         const i=byCycle.findIndex(prev=>sameCycle(prev,s));
         if(i<0)byCycle.push(s);
-        else if(s.at>=byCycle[i].at)byCycle[i]=s;
+        else if(verified(s)!==verified(byCycle[i])){
+            if(verified(s))byCycle[i]=s;
+        }else if(s.at>=byCycle[i].at)byCycle[i]=s;
     }
     if(Array.isArray(old?.cycles))old.cycles.forEach(remember);
     for(const s of result.prior || [])remember(s);
@@ -185,11 +201,22 @@ function calculate(result,old={},now=Date.now()){
     for(const minutes of durations){
         const raw=result.windows.find(w=>w.minutes===minutes);
         const live=point(raw,now);
-        if(result.source==='vscode')restoreClosed(live,raw,old,now);
+        if(windowsAccount)restoreClosed(live,raw,old,now);
         const cache=point(old?.last?.[minutes],now);
-        const authenticated=result.source==='vscode' && raw?.online && raw.fresh && live && now-live.at<=FRESH;
-        const cached=cache && (!live || (!authenticated && (cache.at>live.at ||
-            (cache.at===live.at && cache.spent && !live.spent))));
+        const authenticated=windowsAccount && raw?.online && raw.fresh && live && now-live.at<=FRESH;
+        const same=s=>s && live && s.minutes===minutes && Math.abs(s.reset-live.reset)<=1000;
+        // A missing slot prevents cross-owner reconciliation. Keep the fresh
+        // percentage, but never extrapolate a creator-only subtotal as full usage.
+        if(authenticated)live.verified=true;
+        if(windowsAccount && live && (raw.unavailable || (raw.paired===false &&
+            [cache,...byCycle].some(s=>same(s) && (s.inferred || s.restored || s.incomplete)))))live.incomplete=true;
+        const recentOnline=verified(cache) && same(cache) && now-cache.at<=FRESH && cache.reset>now;
+        const sameRead=verified(cache) && same(cache) && cache.at===live.at && cache.remaining===live.remaining;
+        const cached=cache && (!live ||
+            (cache.at>live.at && (verified(cache) || !authenticated)) ||
+            (recentOnline && !authenticated) ||
+            (sameRead && cache.spent && live.incomplete) ||
+            (!authenticated && cache.at===live.at && cache.spent && !live.spent));
         const s=cached?cache:live;
         if(!s)continue;
         if(!cached && raw.fresh && now-s.at<=FRESH)remember(s);

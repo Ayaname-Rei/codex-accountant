@@ -190,11 +190,23 @@ namespace CodexUsageMonitor
         }
         bool AllowedResponse(Record record,Session session)
         {
-            if(!IdentityMatches(record))return false;
+            if(!IdentityMatches(record) || !IdentityMatches(Ledger.Get(record,"usage") as Record))return false;
+            if(session.Id!=null && record.ContainsKey("session_id") && Ledger.Text(record,"session_id")!=session.Id)return false;
             if(session.Native && !session.OtherOwner)return true;
             // Never infer a foreign turn from nearby context or replayed snapshots.
             return System.Text.RegularExpressions.Regex.IsMatch(Ledger.Text(record,"turn_id")??"",@"\A[A-Za-z0-9_.:-]{1,200}\z") &&
                 (session.Id==null || Ledger.Text(record,"session_id")==session.Id);
+        }
+        bool AllowedSnapshot(Record record,Session session,string thread)
+        {
+            var info=Ledger.Get(record,"info") as Record;
+            foreach(var part in new[]{record,info,Ledger.Get(info,"last_token_usage") as Record,Ledger.Get(record,"rate_limits") as Record})
+            {
+                if(part==null)continue;
+                if(!IdentityMatches(part) || (part.ContainsKey("thread_id") && Ledger.Text(part,"thread_id")!=thread) ||
+                    (session.Id!=null && part.ContainsKey("session_id") && Ledger.Text(part,"session_id")!=session.Id))return false;
+            }
+            return true;
         }
         // Attach only numeric quota evidence, never the event or identity fields.
         // A turn can continue under a new login without changing session_meta.
@@ -223,11 +235,13 @@ namespace CodexUsageMonitor
             }
             post["quotaEvidence"]=LocalSample(at,limits);
         }
-        static QuotaWindow Slot(QuotaSample sample,long minutes)
+        static QuotaWindow Slot(QuotaSample sample,long minutes,DateTimeOffset? responseTime=null)
         {
             if(sample==null || sample.Windows.Count(w=>w.Minutes==minutes)!=1)return null;
             var slot=sample.Windows.First(w=>w.Minutes==minutes);
-            var at=sample.At.ToUnixTimeSeconds();
+            // A tool can finish after the short reset. The evidence must have
+            // arrived by the online read, but it describes the earlier response.
+            var at=(responseTime??sample.At).ToUnixTimeSeconds();
             return slot.Reset>at && slot.Reset-minutes*60<=at?slot:null;
         }
         bool Consistent(UsageAttempt row,QuotaWindow window)
@@ -237,7 +251,7 @@ namespace CodexUsageMonitor
             if(evidence==null)return true;
             if(!string.IsNullOrEmpty(plan) && !string.IsNullOrEmpty(evidence.Owner) &&
                 !string.Equals(plan,evidence.Owner,StringComparison.OrdinalIgnoreCase))return false;
-            var local=Slot(evidence,window.Minutes);
+            var local=Slot(evidence,window.Minutes,row.Time)??Slot(evidence,window.Minutes);
             // An unused window can move by seconds as the first request starts.
             return local==null || Math.Abs(local.Reset-window.Reset)<=(local.Used==0?5:1);
         }
@@ -253,15 +267,13 @@ namespace CodexUsageMonitor
         bool Eligible(UsageAttempt row,QuotaSample online,out QuotaWindow localShort,out QuotaWindow localWeek)
         {
             var evidence=Ledger.Get(row.Post,"quotaEvidence") as QuotaSample;
-            localShort=Slot(evidence,300);
-            localWeek=Slot(evidence,10080);
+            localShort=Slot(evidence,300,row.Time);
+            localWeek=Slot(evidence,10080,row.Time);
             if(evidence==null || evidence.At>online.At || !row.Price.HasValue || Ledger.Get(row.Post,"quotaConflict")!=null ||
                 !string.Equals(plan,evidence.Owner,StringComparison.OrdinalIgnoreCase))return false;
             var liveWeek=Slot(online,10080);
             return localShort!=null && localWeek!=null && liveWeek!=null &&
-                Math.Abs(localWeek.Reset-liveWeek.Reset)<=1 && localWeek.Used<=liveWeek.Used &&
-                row.Time.ToUnixTimeSeconds()>=localWeek.Reset-10080*60 &&
-                row.Time.ToUnixTimeSeconds()>=localShort.Reset-300*60;
+                Math.Abs(localWeek.Reset-liveWeek.Reset)<=1 && localWeek.Used<=liveWeek.Used;
         }
         bool MatchesOnline(UsageAttempt row,QuotaSample online,HashSet<Tuple<long,long>> observed)
         {
@@ -274,6 +286,37 @@ namespace CodexUsageMonitor
             if(liveShort.Reset==0)return localShort.Reset<=online.At.ToUnixTimeSeconds();
             return Math.Abs(localShort.Reset-liveShort.Reset)<=1 ? localShort.Used<=liveShort.Used :
                 localShort.Reset<=online.At.ToUnixTimeSeconds() && localShort.Reset<=liveShort.Reset-300*60+1;
+        }
+        // Only the original exact matches can be endpoints. Do not add a
+        // reconstructed pair to the online observations, even for this read.
+        bool BoundedDrift(List<UsageAttempt> file,int left,int right,QuotaSample online,HashSet<string> counted)
+        {
+            var first=file[left];
+            QuotaWindow anchorShort,anchorWeek;
+            if(!Eligible(first,online,out anchorShort,out anchorWeek))return false;
+            var shortUsed=anchorShort.Used;
+            var weekUsed=anchorWeek.Used;
+            var distinct=new HashSet<string>{first.Response};
+            for(int i=left+1;i<=right;i++)
+            {
+                var row=file[i];
+                var prev=file[i-1];
+                QuotaWindow localShort,localWeek;
+                if(row.Thread!=first.Thread || row.Turn!=first.Turn || row.Session!=first.Session ||
+                    !distinct.Add(row.Response) || (i!=right && counted.Contains(row.Response)) ||
+                    Ledger.Number(row.Post,"sequence")!=Ledger.Number(prev.Post,"sequence")+1 ||
+                    ((QuotaSample)prev.Post["quotaEvidence"]).At>row.Time ||
+                    !Eligible(row,online,out localShort,out localWeek))return false;
+                int tolerance=i==right?0:1;
+                long when=row.Time.ToUnixTimeSeconds();
+                if(Math.Abs(localShort.Reset-anchorShort.Reset)>tolerance || Math.Abs(localWeek.Reset-anchorWeek.Reset)>tolerance ||
+                    when>=anchorShort.Reset || when>=anchorWeek.Reset ||
+                    localShort.Used<shortUsed || localShort.Used>shortUsed+1 ||
+                    localWeek.Used<weekUsed || localWeek.Used>weekUsed+1)return false;
+                shortUsed=localShort.Used;
+                weekUsed=localWeek.Used;
+            }
+            return true;
         }
         IEnumerable<MeterFile> Direct(DateTimeOffset now,Dictionary<string,HistoryThread> books)
         {
@@ -291,31 +334,36 @@ namespace CodexUsageMonitor
                     if(path.EndsWith(".zst",StringComparison.OrdinalIgnoreCase)){gaps++;continue;}
                     seen.Add(path);
                     var f=new FileInfo(path);
-                    string prefix=f.CreationTimeUtc.Ticks+".",stamp=prefix+Stamp(path);
+                    // Use one metadata snapshot for both the read limit and the
+                    // cache stamp. A concurrent append belongs to the next scan.
+                    long end=f.Length;
+                    string revision=f.LastWriteTimeUtc.Ticks+"."+end;
+                    string prefix=f.CreationTimeUtc.Ticks+".",stamp=prefix+revision;
                     Session session=null;
                     if(account!=null)
                     {
                         Tuple<string,bool?,Session> match;
                         if(!ownership.TryGetValue(path,out match) || match.Item1!=stamp)
                             ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id,out session),session);
-                        if(!match.Item2.HasValue){unknown++;live.Remove(path);continue;}
+                        if(!match.Item2.HasValue){unknown++;live.Remove(path);ownership.Remove(path);continue;}
                         session=match.Item3;
                         // A creator mismatch is never a ledger match. Inspect only
                         // editor-referenced threads for possible quota evidence.
                         if(session.OtherOwner && (string.IsNullOrEmpty(plan) || string.IsNullOrEmpty(session.Id) ||
                             !threadKeys.Contains(Digest(t.Id)))){live.Remove(path);continue;}
                         prefix+=session.OtherOwner?"candidate.":session.Native?"native.":"resumed.";
-                        stamp=prefix+Stamp(path);
+                        stamp=prefix+revision;
                     }
                     MeterFile file;
                     if(!live.TryGetValue(path,out file) || file.Stamp!=stamp)
                     {
-                        if(file==null || f.Length<=file.Offset || !file.Stamp.StartsWith(prefix,StringComparison.Ordinal))
+                        if(file==null || end<=file.Offset || !file.Stamp.StartsWith(prefix,StringComparison.Ordinal))
                         {
                             file=new MeterFile();
                             if(session!=null){
                                 file.RequireOwnedResponse=session.Fork || !session.Native || session.OtherOwner;
                                 file.ResponseAllowed=r=>AllowedResponse(r,session);
+                                file.SnapshotAllowed=r=>AllowedSnapshot(r,session,t.Id);
                                 file.OnPairedUsage=PairedUsage;
                             }
                             // A mixed thread's token_count has no trustworthy client attribution.
@@ -325,7 +373,7 @@ namespace CodexUsageMonitor
                                 if(cycles!=null)snapshots[file]=cycles;
                             }
                         }
-                        file.Append(path,t,f.Length,null);
+                        file.Append(path,t,end,null);
                         file.Stamp=stamp;
                         live[path]=file;
                         parsed.Remove(file);
@@ -404,6 +452,7 @@ namespace CodexUsageMonitor
             }
             var next=new Dictionary<MeterFile,List<UsageAttempt>>();
             string warning=prices.Warning;
+            bool unavailable=false;
             IEnumerable<MeterFile> files;
             if(account==null)files=root==null?Desktop():Direct(now,books);
             else
@@ -415,6 +464,7 @@ namespace CodexUsageMonitor
                 }
                 catch(Exception)
                 {
+                    unavailable=true;
                     latest=null;
                     snapshots.Clear();
                     live.Clear();
@@ -532,8 +582,10 @@ namespace CodexUsageMonitor
                 if(check.Windows.Count>0 && stamp<=now){remote=check;samples.Add(check);}
             }
             var inferred=new List<UsageAttempt>();
+            var drift=new HashSet<UsageAttempt>();
             var observed=new HashSet<Tuple<long,long>>();
-            if(remote!=null && !remote.Stale(now) && OnlineShort(remote)!=null && Slot(remote,10080)!=null)
+            bool paired=remote!=null && !remote.Stale(now) && OnlineShort(remote)!=null && Slot(remote,10080)!=null;
+            if(paired)
             {
                 var week=Slot(remote,10080).Reset;
                 var currentShort=OnlineShort(remote);
@@ -551,6 +603,23 @@ namespace CodexUsageMonitor
                     long previous;matched.TryGetValue(key,out previous);
                     matched[key]=Math.Max(previous,row.Time.ToUnixTimeMilliseconds());
                 }
+                var anchors=new HashSet<UsageAttempt>(inferred);
+                foreach(var entry in resumed.Where(p=>p.Value.OtherOwner))
+                {
+                    var file=next[entry.Key];
+                    int left=-1;
+                    for(int i=0;i<file.Count;i++)
+                    {
+                        if(!anchors.Contains(file[i]))continue;
+                        if(left>=0 && i>left+1 && BoundedDrift(file,left,i,remote,responses))
+                            for(int j=left+1;j<i;j++){
+                                responses.Add(file[j].Response);
+                                drift.Add(file[j]);
+                                inferred.Add(file[j]);
+                            }
+                        left=i;
+                    }
+                }
             }
             var windows=new List<object>();
             foreach(var item in samples.SelectMany(s=>s.Windows.Select(win=>new {sample=s,win}))
@@ -564,23 +633,30 @@ namespace CodexUsageMonitor
                 var online=sample==remote;
                 bool fresh=!sample.Stale(now) && ((online && w.Reset==0 && w.Used==0) ||
                     (w.Reset>0 && !w.Expired(now) && w.Reset-w.Minutes*60<=sample.At.ToUnixTimeSeconds()));
-                var extra=online && fresh?inferred.Where(r=>Math.Abs(Slot(Ledger.Get(r.Post,"quotaEvidence") as QuotaSample,w.Minutes).Reset-w.Reset)<=1 &&
+                var extra=online && fresh?inferred.Where(r=>Math.Abs(Slot(Ledger.Get(r.Post,"quotaEvidence") as QuotaSample,w.Minutes,r.Time).Reset-w.Reset)<=1 &&
                     r.Time.ToUnixTimeSeconds()>=w.Reset-w.Minutes*60)
                     .ToList():new List<UsageAttempt>();
+                var adjusted=extra.Where(drift.Contains).ToList();
                 var start=DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes);
                 var rows=account==null?all:accountRows.Where(r=>r.Time>=start && r.Time<=sample.At && Consistent(r,w)).Concat(extra).ToList();
                 var value=fresh && w.Reset>0?QuotaValue.Measure(rows,start,
                     sample.At,(decimal)w.Used,(decimal)w.Left,false,null):new QuotaValue();
                 int reviews=account!=null && value.Missing>0?rows.Count(r=>!r.Price.HasValue && r.Model=="codex-auto-review"):0;
-                int unverified=0;
-                if(w.Minutes==300 && extra.Count>0)
+                var unverified=new HashSet<string>();
+                var pending=new HashSet<string>();
+                if(extra.Count>0)
                 {
                     // Diagnose gaps only within already matched turns. Do not
                     // assign the other responses or expose their prices.
                     var turns=new HashSet<Tuple<string,string>>(extra.Select(r=>Tuple.Create(r.Thread,r.Turn)));
-                    unverified=candidates.Where(r=>r.Time>=start && r.Time<=sample.At && r.Price.HasValue &&
-                        !responses.Contains(r.Response) && Ledger.Get(r.Post,"quotaConflict")==null &&
-                        turns.Contains(Tuple.Create(r.Thread,r.Turn))).Select(r=>r.Response).Distinct().Count();
+                    foreach(var row in candidates)
+                    {
+                        if(row.Time<start || row.Time>sample.At || !row.Price.HasValue || responses.Contains(row.Response) ||
+                            Ledger.Get(row.Post,"quotaConflict")!=null || !turns.Contains(Tuple.Create(row.Thread,row.Turn)))continue;
+                        unverified.Add(row.Response);
+                        var evidence=Ledger.Get(row.Post,"quotaEvidence") as QuotaSample;
+                        if(evidence!=null && evidence.At>sample.At)pending.Add(row.Response);
+                    }
                 }
                 // If an entire file disappeared, the JS ledger can check whether
                 // an exhausted, authenticated short period preserves its cost.
@@ -625,11 +701,12 @@ namespace CodexUsageMonitor
                             checkedUsd+=row.Price.Value;
                         }
                         closed.Add(new {reset=reset*1000,inferred=0,inferredUsd=0m,checkedAt,checkedWeek=w.Reset*1000,
-                            @checked=ids.Count,checkedUsd});
+                            @checked=ids.Count,checkedUsd,overlap=ids.Count(unverified.Contains)});
                     }
                 }
                 windows.Add(new {minutes=w.Minutes,remaining=w.Left,reset=w.Reset*1000,at=sample.At.ToUnixTimeMilliseconds(),
-                    closed,reviews,unverified,
+                    closed,reviews,unverified=unverified.Count,pending=pending.Count,drift=adjusted.Count,driftUsd=adjusted.Sum(r=>r.Price.Value),
+                    paired,unavailable,
                     online,fresh,capacity=value.Capacity,left=value.Remaining,priced=value.Count,missing=value.Missing,
                     inferred=extra.Count,inferredUsd=extra.Sum(r=>r.Price.Value),
                     spent=value.Count>0?(decimal?)value.Cost:null});

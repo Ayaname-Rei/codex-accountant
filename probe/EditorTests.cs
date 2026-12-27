@@ -16,7 +16,7 @@ namespace CodexUsageMonitor
     }
     internal static class EditorTests
     {
-        static void Assert(bool value,string name){if(!value)throw new Exception(name);}
+        static void Assert(bool value,string name){if(!value){Console.Error.WriteLine("FAIL "+name);throw new Exception(name);}}
         static Record Snapshot(EditorBridge reader, DateTimeOffset now,params string[] folders)
         {
             var json=Ledger.Json.Serialize(reader.Read(folders,now));
@@ -132,6 +132,55 @@ namespace CodexUsageMonitor
             Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"stale online sample");
             online["at"]=now.ToUnixTimeMilliseconds();
             var adjacent=paired.Replace(shortReset.ToString(),(shortReset+1).ToString());
+            var middle=exact.Replace("resp-id","middle").Replace(now.AddSeconds(-5).ToString("o"),now.AddSeconds(-3).ToString("o"));
+            var right=exact.Replace("resp-id","right").Replace(now.AddSeconds(-5).ToString("o"),now.AddSeconds(-1).ToString("o"));
+            Func<string,int,string> at=(line,seconds)=>line.Replace(now.AddSeconds(-1).ToString("o"),now.AddSeconds(seconds).ToString("o"));
+            var before=at(paired,-4);
+            var drift=at(adjacent.Replace(weekReset.ToString(),(weekReset+1).ToString()),-2);
+            var after=at(paired,0);
+            File.WriteAllLines(file,new[]{changed,exact,before,middle,after});
+            online["at"]=now.AddSeconds(-1).ToUnixTimeMilliseconds();
+            var cutoffReader=meterFor();
+            var waiting=read(cutoffReader,proof);
+            online["at"]=now.ToUnixTimeMilliseconds();
+            var caughtUp=read(cutoffReader,proof);
+            foreach(int i in new[]{0,1})
+                Assert((int)Part(waiting,"windows",i)["pending"]==1 && (int)Part(waiting,"windows",i)["priced"]==1 &&
+                    (int)Part(caughtUp,"windows",i)["pending"]==0 && (int)Part(caughtUp,"windows",i)["priced"]==2,
+                    "late snapshot is pending until the next online sample");
+            Func<string[],Record> bracket=events=>{
+                File.WriteAllLines(file,new[]{changed,exact,before}.Concat(events).Concat(new[]{right,after}));
+                return read(meterFor(),proof);
+            };
+            var bounded=bracket(new[]{middle,drift});
+            foreach(int i in new[]{0,1}){
+                var win=Part(bounded,"windows",i);
+                Assert((int)win["priced"]==3 && (int)win["inferred"]==3 && (int)win["drift"]==1 &&
+                    Convert.ToDecimal(win["driftUsd"])==.2112m && Convert.ToDecimal(win["spent"])==.6336m,
+                    "one-second drift between two exact anchors");
+            }
+            Assert(((object[])bounded["daily"]).Length==0 && (int)Part(bounded,"periods",2)["count"]==0,"drift is quota only");
+            var twice=bracket(new[]{middle,drift,middle.Replace("middle","middle2").Replace(now.AddSeconds(-3).ToString("o"),now.AddSeconds(-2).ToString("o")),drift});
+            Assert((int)Part(twice,"windows")["drift"]==2 && (int)Part(twice,"windows",1)["priced"]==4,"consecutive drift");
+            foreach(var bad in new[]{drift.Replace("12000","12001"),drift.Replace("plus","other"),
+                drift.Replace((shortReset+1).ToString(),(shortReset+2).ToString()),
+                drift.Replace((weekReset+1).ToString(),(weekReset+2).ToString()),
+                drift.Replace("\"used_percent\":19","\"used_percent\":18"),drift.Replace("\"used_percent\":3","\"used_percent\":4"),
+                drift.Replace("\"info\"","\"account_id\":\"other\",\"info\""),at(adjacent,0)}){
+                var denied=bracket(new[]{middle,bad});
+                Assert((int)Part(denied,"windows")["priced"]==2 && (int)Part(denied,"windows",1)["priced"]==2,
+                    "unpaired, conflicting, non-monotone or out-of-order drift rejected");
+            }
+            foreach(var gap in new[]{middle.Replace("middle","gap").Replace("current","previous"),
+                middle.Replace("middle","gap").Replace("22222222-2222-4222-8222-222222222222","another-turn"),
+                Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-2).ToString("o"),type="event_msg",payload=new {type="task_complete"}}),
+                Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-2).ToString("o"),type="compacted",payload=new {}})})
+                Assert((int)Part(bracket(new[]{middle,drift,gap}),"windows")["priced"]==2,"no bridging over rejected records or compaction");
+            File.WriteAllLines(file,new[]{changed,exact,before,middle,drift,right,after.Replace(shortReset.ToString(),(shortReset-1).ToString())});
+            online["previous"]=new object[]{new Record{{"short",shortReset-1},{"week",weekReset}}};
+            Assert((int)Part(read(meterFor(),proof),"windows")["drift"]==0,"different exact pairs cannot bracket drift");
+            online.Remove("previous");
+            Console.WriteLine("PASS contiguous, monotone, two-sided reset drift with exact online anchors");
             File.WriteAllLines(file,new[]{changed,exact,paired,exact.Replace("resp-id","another"),adjacent});
             Assert((int)Part(read(meterFor(),proof),"windows")["priced"]==1,"unobserved one-second difference is not proof");
             online["previous"]=new object[]{new Record{{"short",shortReset+1},{"week",weekReset}}};
@@ -159,6 +208,9 @@ namespace CodexUsageMonitor
             var nextTurn=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-2).ToString("o"),type="turn_context",payload=new {turn_id="next"}});
             File.WriteAllLines(file,new[]{changed,slow,nextTurn,paired});
             Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"never pair across turn boundary");
+            var ending=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-2).ToString("o"),type="event_msg",payload=new {type="turn_aborted"}});
+            File.WriteAllLines(file,new[]{changed,slow,ending,paired});
+            Assert(Part(read(meterFor(),proof),"windows")["spent"]==null,"never pair after turn abort");
             var pastShort=shortReset-5*3600;
             File.WriteAllLines(file,new[]{changed,exact.Replace(now.AddSeconds(-5).ToString("o"),now.AddHours(-3).AddSeconds(-5).ToString("o")),
                 paired.Replace(now.AddSeconds(-1).ToString("o"),now.AddHours(-3).AddSeconds(-1).ToString("o")).Replace(shortReset.ToString(),pastShort.ToString())});
@@ -184,6 +236,17 @@ namespace CodexUsageMonitor
                 .Replace(now.AddSeconds(-5).ToString("o"),now.AddHours(-3).AddSeconds(-5).ToString("o"));
             var oldPair=paired.Replace(now.AddSeconds(-1).ToString("o"),now.AddHours(-3).AddSeconds(-1).ToString("o"))
                 .Replace(shortReset.ToString(),pastShort.ToString());
+            var lateCall=oldCall.Replace(now.AddHours(-3).AddSeconds(-5).ToString("o"),DateTimeOffset.FromUnixTimeSeconds(pastShort-6).ToString("o"));
+            var latePair=oldPair.Replace(now.AddHours(-3).AddSeconds(-1).ToString("o"),DateTimeOffset.FromUnixTimeSeconds(pastShort+204).ToString("o"));
+            online["previous"]=new object[]{new Record{{"short",pastShort},{"week",weekReset}}};
+            File.WriteAllLines(file,new[]{changed,lateCall,latePair,exact,paired});
+            var delayed=read(meterFor(),proof);
+            Assert((int)Part(delayed,"windows")["priced"]==1 && (int)Part(delayed,"windows",1)["priced"]==2,
+                "response before reset with delayed evidence belongs to week only");
+            File.WriteAllLines(file,new[]{changed,lateCall.Replace(DateTimeOffset.FromUnixTimeSeconds(pastShort-6).ToString("o"),
+                DateTimeOffset.FromUnixTimeSeconds(pastShort).ToString("o")),latePair,exact,paired});
+            Assert((int)Part(read(meterFor(),proof),"windows",1)["priced"]==1,"end of interval excluded");
+            online.Remove("previous");
             File.WriteAllLines(file,new[]{changed,oldCall,oldPair,oldCall,oldPair,exact,paired,
                 exact.Replace("resp-id","different"),paired.Replace("12000","12001")});
             var checkedResult=read(meterFor(),proof);
@@ -193,6 +256,7 @@ namespace CodexUsageMonitor
                 "only the old aggregate may be recovered, deduplicate corroborating evidence");
             Assert((int)Part(checkedResult,"windows")["unverified"]==1 &&
                 (int)Part(checkedResult,"windows")["priced"]==1,"unverified same-turn response is only a diagnostic");
+            Assert((int)Part(checkedResult,"windows",1)["unverified"]==2,"weekly unverified before aggregate reconciliation");
             Assert(((object[])checkedResult["daily"]).Length==0 && (int)Part(checkedResult,"periods",2)["count"]==0,
                 "aggregate recovery never writes detail or daily rows");
             Assert((int)Part(Part(read(meterFor(),wrong),"windows",1),"closed")["checked"]==0,"no turn proof");
@@ -301,6 +365,22 @@ namespace CodexUsageMonitor
             var legacyOnly=Part(Snapshot(new EditorBridge(null,root,account,user,"plus"),now,project),"periods",2);
             Assert((int)legacyOnly["tokens"]==13000 && (int)legacyOnly["count"]==1
                 && Convert.ToDecimal(legacyOnly["usd"])==.0268m,"snapshot only legacy");
+            foreach(var rejected in new[]{
+                new[]{meta,legacySnapshot.Replace("\"info\"","\"account_id\":\"other\",\"info\"")},
+                new[]{meta,legacySnapshot.Replace("\"info\"","\"thread_id\":\"other\",\"info\"")},
+                new[]{meta,priorityRecord.Replace("\"usage\"","\"user_id\":\"other\",\"usage\""),prioritySnapshot},
+                new[]{meta,legacySnapshot.Replace("\"last_token_usage\"","\"user_id\":\"other\",\"last_token_usage\"")}})
+            {
+                File.WriteAllLines(file,rejected);
+                var isolated=Snapshot(new EditorBridge(null,root,account,user,"plus"),now,project);
+                Assert((int)Part(isolated,"periods",2)["count"]==0 && ((object[])isolated["windows"]).Length==0,
+                    "conflicting identity cannot be replayed as a native usage or quota snapshot");
+            }
+            File.WriteAllLines(file,new[]{meta,priorityRecord});
+            var busyReader=new EditorBridge(null,root,account,user,"plus");
+            using(File.Open(file,FileMode.Open,FileAccess.Read,FileShare.None))
+                Assert((int)Part(Snapshot(busyReader,now),"periods",2)["count"]==0,"locked file is not trusted");
+            Assert((int)Part(Snapshot(busyReader,now),"periods",2)["count"]==1,"unlocked unchanged file is retried");
             File.WriteAllLines(file,new[]{meta,prioritySettings,priorityRecord,prioritySnapshot.Replace(turn,"other-turn")});
             var mixed=Part(Snapshot(new EditorBridge(null,root,account,user,"plus"),now),"periods",2);
             Assert((int)mixed["count"]==2,"legacy and explicit turns");
@@ -327,7 +407,7 @@ namespace CodexUsageMonitor
             Directory.CreateDirectory(data);
             const string id="11111111-1111-4111-8111-111111111111";
             const string project=@"D:\PRIVATE";
-            var now=DateTimeOffset.UtcNow.AddMinutes(-1);
+            var now=DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeMilliseconds());
             using(var db=new Ledger(Path.Combine(root,"state_5.sqlite")))db.EditorFixture(id,project,now.ToUnixTimeSeconds());
             var file=Path.Combine(dir,"rollout-2026-12-15T00-00-01-"+id+".jsonl");
             var usage=new {input_tokens=12000,cached_input_tokens=4000,output_tokens=1000};

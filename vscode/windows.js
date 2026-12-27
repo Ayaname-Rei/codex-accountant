@@ -100,15 +100,19 @@ function identity(reply) {
 }
 
 function snapshot(reply,owner) {
-    if(reply.accountId!==owner.accountId)return null;
+    if(reply.accountId!==owner.accountId || (reply.userId!=null && reply.userId!==owner.userId))return null;
     const bucket=reply.rateLimitsByLimitId?.codex ?? reply.rateLimits;
     if(!bucket || (bucket.limitId!=null && bucket.limitId!=='codex'))return null;
+    if(owner.plan && bucket.planType && bucket.planType.toLowerCase()!==owner.plan)return null;
     const sample={at:Date.now()};
     for(const key of ['primary','secondary']){
         const w=bucket[key];
         if(!w || ![300,10080].includes(w.windowDurationMins) || !Number.isFinite(w.usedPercent)
             || w.usedPercent<0 || w.usedPercent>100)continue;
-        if(!(Number.isSafeInteger(w.resetsAt) && w.resetsAt*1000>sample.at) && !(w.usedPercent===0 && !w.resetsAt))continue;
+        const valid=Number.isSafeInteger(w.resetsAt) && w.resetsAt*1000>sample.at &&
+            w.resetsAt*1000<=sample.at+w.windowDurationMins*60000;
+        if(!valid && !(w.usedPercent===0 && (w.resetsAt==null || w.resetsAt===0)))continue;
+        if(sample.primary?.windowDurationMins===w.windowDurationMins)return null;
         sample[key]={windowDurationMins:w.windowDurationMins,usedPercent:w.usedPercent,resetsAt:w.resetsAt||0};
     }
     return sample.primary || sample.secondary ? sample : null;

@@ -160,6 +160,9 @@ namespace CodexUsageMonitor
         internal bool Explicit, Invalid;
         internal bool RequireOwnedResponse {get;set;}
         internal Func<Record,bool> ResponseAllowed {get;set;}
+        internal Func<Record,bool> SnapshotAllowed {get;set;}
+        private bool rejectedResponse;
+        private long responseSequence;
         internal Action<DateTimeOffset,Record> OnLimits {get;set;}
         // Only the editor opts in. One token_count can corroborate at most one
         // preceding response, even across an incremental read boundary.
@@ -168,6 +171,7 @@ namespace CodexUsageMonitor
         internal List<Record> Data=new List<Record>();
         private static readonly Regex Header=new Regex(@"^\s*\{\s*""timestamp""\s*:\s*""([^""]+)""\s*,(?:\s*""[a-z_]+""\s*:\s*\d+\s*,)?\s*""type""\s*:\s*""(turn_context|event_msg|token_usage_record|compacted)""\s*,\s*""payload""\s*:\s*\{",RegexOptions.Compiled);
         private static readonly Regex MeterEvent=new Regex(@"^\s*""type""\s*:\s*""(token_count|thread_settings_applied)""",RegexOptions.Compiled);
+        private static readonly Regex TurnBoundary=new Regex(@"^\s*""type""\s*:\s*""(task_started|task_complete|turn_aborted)""",RegexOptions.Compiled);
         private static readonly Regex Context=new Regex(@"""(model|effort|turn_id|service_tier)""\s*:\s*""([A-Za-z0-9_.:-]{1,160})""",RegexOptions.Compiled);
         private static readonly string[] Fields={"input_tokens","cached_input_tokens","output_tokens","reasoning_output_tokens","cache_write_input_tokens","total_tokens"};
         private static readonly string[] Keys={"input","cached","output","reasoning","cacheWrite","total"};
@@ -183,6 +187,9 @@ namespace CodexUsageMonitor
             string kind=m.Groups[2].Value;
             DateTimeOffset when;
             if(!DateTimeOffset.TryParse(m.Groups[1].Value,CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out when))return;
+            // Keep holes in the editor's sequence, including rejected responses.
+            // Adjacent rows in a filtered list need not be consecutive in the file.
+            if(OnPairedUsage!=null && kind!="event_msg")responseSequence++;
             if(kind=="compacted")
             {
                 awaitingSnapshot=null;
@@ -192,6 +199,7 @@ namespace CodexUsageMonitor
             if(kind=="turn_context")
             {
                 awaitingSnapshot=null;
+                rejectedResponse=false;
                 Effort=null; Turn=null;
                 var found=new HashSet<string>();
                 foreach(Match pair in Context.Matches(line))
@@ -206,9 +214,20 @@ namespace CodexUsageMonitor
                 }
                 return;
             }
-            if(kind=="event_msg" && !MeterEvent.IsMatch(line.Substring(m.Length,Math.Min(80,line.Length-m.Length)))) return;
+            if(kind=="event_msg")
+            {
+                string head=line.Substring(m.Length,Math.Min(80,line.Length-m.Length));
+                if(OnPairedUsage!=null && TurnBoundary.IsMatch(head))
+                {
+                    awaitingSnapshot=null;
+                    responseSequence++;
+                }
+                if(!MeterEvent.IsMatch(head))return;
+            }
             var previous=awaitingSnapshot;
             awaitingSnapshot=null;
+            bool exact=kind=="token_usage_record";
+            if(exact && ResponseAllowed!=null)rejectedResponse=true;
             var raw=Ledger.Json.DeserializeObject(line) as Record;
             var record=Ledger.Get(raw,"payload") as Record;
             if(record==null)return;
@@ -220,13 +239,17 @@ namespace CodexUsageMonitor
                 else if(settings!=null && settings.ContainsKey("service_tier"))Tier=Code(settings,"service_tier");
                 return;
             }
+            if(!exact && (rejectedResponse || (SnapshotAllowed!=null && !SnapshotAllowed(record))))
+            {
+                if(previous!=null)previous["quotaConflict"]=true;
+                return;
+            }
             if(OnLimits!=null && Ledger.Text(record,"type")=="token_count")
             {
                 if(RequireOwnedResponse && !Explicit)return;
                 var limits=Ledger.Get(record,"rate_limits") as Record;
                 if(limits!=null)OnLimits(when,limits);
             }
-            bool exact=kind=="token_usage_record";
             if(exact && ResponseAllowed!=null && !ResponseAllowed(record))return;
             var info=Ledger.Get(record,"info") as Record;
             var usage=exact?Ledger.Get(record,"usage") as Record:Ledger.Get(info,"last_token_usage") as Record;
@@ -268,7 +291,12 @@ namespace CodexUsageMonitor
                 if(number.HasValue)row[Keys[i]]=number.Value;
             }
             Data.Add(row);
-            if(exact && response!=null && OnPairedUsage!=null)awaitingSnapshot=row;
+            if(exact && OnPairedUsage!=null)
+            {
+                rejectedResponse=false;
+                row["sequence"]=responseSequence;
+                if(response!=null)awaitingSnapshot=row;
+            }
         }
 
         internal void Append(string path,HistoryThread item,long end,string decoder)

@@ -88,6 +88,10 @@ assert.ok(controls.range.textContent.includes('VS Code'));
 listener({data:{...editor,windows:[{...editor.windows[0],inferred:2,inferredUsd:1.25}]}});
 assert.ok(JSON.stringify(controls.limits).includes('2 次续聊推断，约 $1.25'));
 assert.ok(controls.notes.textContent.includes('两个在线重置时间'));
+listener({data:{...editor,windows:[{...editor.windows[0],minutes:10080,inferred:10,inferredUsd:4,drift:2,driftUsd:.75,unverified:4,pending:1},
+    {...editor.windows[0],capacity:null,incomplete:true}]}});
+for(const text of ['其中 2 次重置时间偏差 1 秒','约 $0.75','3 次响应未通过','1 次用量快照晚于额度采样','暂停用本期金额推算总额'])
+    assert.ok(JSON.stringify(controls.limits).includes(text));
 listener({data:{...editor,windows:[{...editor.windows[0],minutes:10080,restored:3,restoredUsd:1.25}]}});
 assert.ok(JSON.stringify(controls.limits).includes('补回 3 次已核对费用，约 $1.25'));
 listener({data:{...editor,windows:[{...editor.windows[0],reviews:1,unverified:2},

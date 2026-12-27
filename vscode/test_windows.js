@@ -67,7 +67,10 @@ async function main(){
     assert.equal(first.quota.primary.usedPercent,20);
     const cached=await query([who(owner)],first);
     assert.ok(!cached.changed && cached.quota===first.quota);
-    for(const bad of [null,{...quota,accountId:'other'},{...quota,rateLimits:{limitId:'other',primary}}]){
+    for(const bad of [null,{...quota,accountId:'other'},{...quota,userId:'other'},
+        {...quota,rateLimits:{limitId:'other',primary}},{...quota,rateLimits:{primary,planType:'pro'}},
+        {...quota,rateLimits:{primary,secondary:primary}},
+        {...quota,rateLimits:{primary:{...primary,resetsAt:primary.resetsAt+18000}}}]){
         const failed=await query([who(owner),limits(bad),who(owner)],first,'manual',0);
         assert.ok(failed.failed && failed.quota===first.quota);
     }
