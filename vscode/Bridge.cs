@@ -241,24 +241,39 @@ namespace CodexUsageMonitor
             // An unused window can move by seconds as the first request starts.
             return local==null || Math.Abs(local.Reset-window.Reset)<=(local.Used==0?5:1);
         }
-        bool MatchesOnline(UsageAttempt row,QuotaSample online,HashSet<Tuple<long,long>> observed)
+        static QuotaWindow OnlineShort(QuotaSample online)
+        {
+            var slot=Slot(online,300);
+            if(slot!=null)return slot;
+            // Some idle reads have no 5h reset yet. They can still confirm a
+            // week with previously authenticated, already finished periods.
+            var slots=online.Windows.Where(w=>w.Minutes==300).ToList();
+            return slots.Count==1 && slots[0].Reset==0 && slots[0].Used==0?slots[0]:null;
+        }
+        bool Eligible(UsageAttempt row,QuotaSample online,out QuotaWindow localShort,out QuotaWindow localWeek)
         {
             var evidence=Ledger.Get(row.Post,"quotaEvidence") as QuotaSample;
-            if(evidence==null || evidence.At>online.At || !row.Price.HasValue ||
+            localShort=Slot(evidence,300);
+            localWeek=Slot(evidence,10080);
+            if(evidence==null || evidence.At>online.At || !row.Price.HasValue || Ledger.Get(row.Post,"quotaConflict")!=null ||
                 !string.Equals(plan,evidence.Owner,StringComparison.OrdinalIgnoreCase))return false;
-            var localShort=Slot(evidence,300);
-            var localWeek=Slot(evidence,10080);
-            var liveShort=Slot(online,300);
             var liveWeek=Slot(online,10080);
-            if(localShort==null || localWeek==null || liveShort==null || liveWeek==null ||
-                Math.Abs(localWeek.Reset-liveWeek.Reset)>1 || localWeek.Used>liveWeek.Used ||
-                row.Time.ToUnixTimeSeconds()<localWeek.Reset-10080*60 ||
-                row.Time.ToUnixTimeSeconds()<localShort.Reset-300*60)return false;
+            return localShort!=null && localWeek!=null && liveWeek!=null &&
+                Math.Abs(localWeek.Reset-liveWeek.Reset)<=1 && localWeek.Used<=liveWeek.Used &&
+                row.Time.ToUnixTimeSeconds()>=localWeek.Reset-10080*60 &&
+                row.Time.ToUnixTimeSeconds()>=localShort.Reset-300*60;
+        }
+        bool MatchesOnline(UsageAttempt row,QuotaSample online,HashSet<Tuple<long,long>> observed)
+        {
+            QuotaWindow localShort,localWeek;
+            if(!Eligible(row,online,out localShort,out localWeek))return false;
             // A countdown can oscillate between adjacent seconds. Never infer a
             // pair from proximity or combine halves from separate online reads.
             if(!observed.Contains(Tuple.Create(localShort.Reset,localWeek.Reset)))return false;
+            var liveShort=OnlineShort(online);
+            if(liveShort.Reset==0)return localShort.Reset<=online.At.ToUnixTimeSeconds();
             return Math.Abs(localShort.Reset-liveShort.Reset)<=1 ? localShort.Used<=liveShort.Used :
-                localShort.Reset<=liveShort.Reset-300*60;
+                localShort.Reset<=online.At.ToUnixTimeSeconds() && localShort.Reset<=liveShort.Reset-300*60+1;
         }
         IEnumerable<MeterFile> Direct(DateTimeOffset now,Dictionary<string,HistoryThread> books)
         {
@@ -518,11 +533,12 @@ namespace CodexUsageMonitor
             }
             var inferred=new List<UsageAttempt>();
             var observed=new HashSet<Tuple<long,long>>();
-            if(remote!=null && !remote.Stale(now) && Slot(remote,300)!=null && Slot(remote,10080)!=null)
+            if(remote!=null && !remote.Stale(now) && OnlineShort(remote)!=null && Slot(remote,10080)!=null)
             {
                 var week=Slot(remote,10080).Reset;
-                observed.Add(Tuple.Create(Slot(remote,300).Reset,week));
-                foreach(var pair in (Ledger.Get(quota,"previous") as object[]??new object[0]).OfType<Record>().Take(64))
+                var currentShort=OnlineShort(remote);
+                if(currentShort.Reset>0)observed.Add(Tuple.Create(currentShort.Reset,week));
+                foreach(var pair in (Ledger.Get(quota,"previous") as object[]??new object[0]).OfType<Record>().Take(260))
                 {
                     long a=Ledger.Number(pair,"short")??0,b=Ledger.Number(pair,"week")??0;
                     if(a>0 && a<4102444800L && b>=week-1 && b<=week+1)observed.Add(Tuple.Create(a,b));
@@ -551,27 +567,69 @@ namespace CodexUsageMonitor
                 var extra=online && fresh?inferred.Where(r=>Math.Abs(Slot(Ledger.Get(r.Post,"quotaEvidence") as QuotaSample,w.Minutes).Reset-w.Reset)<=1 &&
                     r.Time.ToUnixTimeSeconds()>=w.Reset-w.Minutes*60)
                     .ToList():new List<UsageAttempt>();
-                var rows=account==null?all:accountRows.Where(r=>Consistent(r,w)).Concat(extra);
-                var value=fresh && w.Reset>0?QuotaValue.Measure(rows,DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes),
+                var start=DateTimeOffset.FromUnixTimeSeconds(w.Reset).AddMinutes(-w.Minutes);
+                var rows=account==null?all:accountRows.Where(r=>r.Time>=start && r.Time<=sample.At && Consistent(r,w)).Concat(extra).ToList();
+                var value=fresh && w.Reset>0?QuotaValue.Measure(rows,start,
                     sample.At,(decimal)w.Used,(decimal)w.Left,false,null):new QuotaValue();
+                int reviews=account!=null && value.Missing>0?rows.Count(r=>!r.Price.HasValue && r.Model=="codex-auto-review"):0;
+                int unverified=0;
+                if(w.Minutes==300 && extra.Count>0)
+                {
+                    // Diagnose gaps only within already matched turns. Do not
+                    // assign the other responses or expose their prices.
+                    var turns=new HashSet<Tuple<string,string>>(extra.Select(r=>Tuple.Create(r.Thread,r.Turn)));
+                    unverified=candidates.Where(r=>r.Time>=start && r.Time<=sample.At && r.Price.HasValue &&
+                        !responses.Contains(r.Response) && Ledger.Get(r.Post,"quotaConflict")==null &&
+                        turns.Contains(Tuple.Create(r.Thread,r.Turn))).Select(r=>r.Response).Distinct().Count();
+                }
                 // If an entire file disappeared, the JS ledger can check whether
                 // an exhausted, authenticated short period preserves its cost.
                 var closed=new List<object>();
-                if(online && fresh && w.Minutes==10080 && observed.Count>0)
+                if(online && fresh && w.Minutes==10080 && w.Used>0 && OnlineShort(remote)!=null)
                 {
-                    long boundary=Slot(remote,300).Reset-300*60;
-                    foreach(var reset in observed.Where(p=>p.Item2==w.Reset).Select(p=>p.Item1)
+                    long current=OnlineShort(remote).Reset;
+                    long boundary=current==0?remote.At.ToUnixTimeSeconds():current-300*60;
+                    var ended=new Dictionary<long,long>();
+                    foreach(var part in (Ledger.Get(quota,"ended") as object[]??new object[0]).OfType<Record>().Take(34))
+                    {
+                        long reset=Ledger.Number(part,"reset")??0,at=Ledger.Number(part,"at")??0;
+                        if(reset>0 && reset%1000==0 && at>=reset-18000000 && at<reset)ended[reset/1000]=at;
+                    }
+                    var known=observed.Where(p=>p.Item2==w.Reset).Select(p=>p.Item1);
+                    foreach(var reset in known.Union(ended.Keys)
                         .Where(s=>s<=boundary && s-300*60>=w.Reset-10080*60))
                     {
                         var until=DateTimeOffset.FromUnixTimeSeconds(reset);
                         var since=until.AddMinutes(-300);
                         if(accountRows.Any(r=>r.Time>=since && r.Time<until && r.Price.HasValue && Consistent(r,w)))continue;
                         var segment=extra.Where(r=>r.Time>=since && r.Time<until).ToList();
-                        closed.Add(new {reset=reset*1000,inferred=segment.Count,inferredUsd=segment.Sum(r=>r.Price.Value)});
+                        if(observed.Contains(Tuple.Create(reset,w.Reset))){
+                            closed.Add(new {reset=reset*1000,inferred=segment.Count,inferredUsd=segment.Sum(r=>r.Price.Value)});
+                            continue;
+                        }
+                        // An older v4 cache may have evicted all exact pairs.
+                        // Only corroborate a stored total for an empty segment.
+                        // Never promote candidates to ledger rows or new online pairs.
+                        if(segment.Count!=0)continue;
+                        var checkedAt=ended[reset];
+                        var ids=new HashSet<string>();
+                        decimal checkedUsd=0;
+                        foreach(var row in candidates)
+                        {
+                            if(row.Time<since || row.Time>=until || responses.Contains(row.Response))continue;
+                            QuotaWindow localShort,localWeek;
+                            if(!Eligible(row,remote,out localShort,out localWeek) || localWeek.Reset!=w.Reset ||
+                                Math.Abs(localShort.Reset-reset)>1 ||
+                                ((QuotaSample)row.Post["quotaEvidence"]).At.ToUnixTimeMilliseconds()>checkedAt ||
+                                !ids.Add(row.Response))continue;
+                            checkedUsd+=row.Price.Value;
+                        }
+                        closed.Add(new {reset=reset*1000,inferred=0,inferredUsd=0m,checkedAt,checkedWeek=w.Reset*1000,
+                            @checked=ids.Count,checkedUsd});
                     }
                 }
                 windows.Add(new {minutes=w.Minutes,remaining=w.Left,reset=w.Reset*1000,at=sample.At.ToUnixTimeMilliseconds(),
-                    closed,
+                    closed,reviews,unverified,
                     online,fresh,capacity=value.Capacity,left=value.Remaining,priced=value.Count,missing=value.Missing,
                     inferred=extra.Count,inferredUsd=extra.Sum(r=>r.Price.Value),
                     spent=value.Count>0?(decimal?)value.Cost:null});

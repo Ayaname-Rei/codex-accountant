@@ -137,6 +137,7 @@ namespace CodexUsageMonitor
             online["previous"]=new object[]{new Record{{"short",shortReset+1},{"week",weekReset}}};
             var driftReader=meterFor();
             var both=read(driftReader,proof);
+            Assert((int)Part(both,"windows")["unverified"]==0,"all priced turn responses were matched");
             foreach(int i in new[]{0,1})
                 Assert((int)Part(both,"windows",i)["inferred"]==2 && Convert.ToDecimal(Part(both,"windows",i)["spent"])==.4224m,
                     "two online reset variants counted once each");
@@ -166,9 +167,56 @@ namespace CodexUsageMonitor
             var later=read(meterFor(),proof);
             Assert(Part(later,"windows")["spent"]==null && (int)Part(later,"windows",1)["inferred"]==1,"earlier online pair only in week");
             Assert((int)Part(Part(later,"windows",1),"closed")["inferred"]==1,"report recomputed portion of closed period");
+            online["previous"]=Enumerable.Range(0,75).Select(i=>(object)new Record{{"short",shortReset-i-60},{"week",weekReset}})
+                .Concat(new object[]{new Record{{"short",pastShort},{"week",weekReset}}}).ToArray();
+            Assert((int)Part(read(meterFor(),proof),"windows",1)["inferred"]==1,"do not truncate pair 76");
+            var active=online["primary"];
+            online["primary"]=new Record{{"windowDurationMins",300},{"usedPercent",0},{"resetsAt",0}};
+            var idle=read(meterFor(),proof);
+            Assert(Part(idle,"windows")["spent"]==null && (int)Part(idle,"windows",1)["inferred"]==1,
+                "unstarted 5h window retains previous verified periods");
+            online["primary"]=active;
+            online.Remove("previous");
+            var cutoff=now.AddHours(-2).AddMinutes(-5).ToUnixTimeMilliseconds();
+            var ended=new Record{{"reset",pastShort*1000},{"at",cutoff}};
+            online["ended"]=new object[]{ended};
+            var oldCall=exact.Replace("resp-id","past-id")
+                .Replace(now.AddSeconds(-5).ToString("o"),now.AddHours(-3).AddSeconds(-5).ToString("o"));
+            var oldPair=paired.Replace(now.AddSeconds(-1).ToString("o"),now.AddHours(-3).AddSeconds(-1).ToString("o"))
+                .Replace(shortReset.ToString(),pastShort.ToString());
+            File.WriteAllLines(file,new[]{changed,oldCall,oldPair,oldCall,oldPair,exact,paired,
+                exact.Replace("resp-id","different"),paired.Replace("12000","12001")});
+            var checkedResult=read(meterFor(),proof);
+            var closed=Part(Part(checkedResult,"windows",1),"closed");
+            Assert((int)closed["checked"]==1 && Convert.ToDecimal(closed["checkedUsd"])==.2112m &&
+                (int)closed["inferred"]==0 && (int)Part(checkedResult,"windows",1)["priced"]==1,
+                "only the old aggregate may be recovered, deduplicate corroborating evidence");
+            Assert((int)Part(checkedResult,"windows")["unverified"]==1 &&
+                (int)Part(checkedResult,"windows")["priced"]==1,"unverified same-turn response is only a diagnostic");
+            Assert(((object[])checkedResult["daily"]).Length==0 && (int)Part(checkedResult,"periods",2)["count"]==0,
+                "aggregate recovery never writes detail or daily rows");
+            Assert((int)Part(Part(read(meterFor(),wrong),"windows",1),"closed")["checked"]==0,"no turn proof");
+            ended["at"]=now.AddHours(-4).ToUnixTimeMilliseconds();
+            Assert((int)Part(Part(read(meterFor(),proof),"windows",1),"closed")["checked"]==0,"no evidence after cutoff");
+            ended["at"]=cutoff;
+            foreach(var bad in new[]{oldPair.Replace("12000","12001"),oldPair.Replace("plus","other"),
+                oldPair.Replace(pastShort.ToString(),(pastShort+32).ToString()),
+                oldPair.Replace(weekReset.ToString(),(weekReset+1).ToString()),
+                oldPair.Replace("\"info\"","\"account_id\":\"other\",\"info\"")})
+            {
+                File.WriteAllLines(file,new[]{changed,oldCall,bad});
+                Assert((int)Part(Part(read(meterFor(),proof),"windows",1),"closed")["checked"]==0,
+                    "corroboration rejects usage, plan, reset and owner conflicts");
+            }
+            online["previous"]=new object[]{new Record{{"short",pastShort},{"week",weekReset}}};
             File.WriteAllLines(file,new[]{meta,exact.Replace(now.AddSeconds(-5).ToString("o"),now.AddHours(-3).AddSeconds(-5).ToString("o")),
                 paired.Replace(now.AddSeconds(-1).ToString("o"),now.AddHours(-3).AddSeconds(-1).ToString("o")).Replace(shortReset.ToString(),pastShort.ToString())});
             Assert(((object[])Part(read(meterFor(),proof),"windows",1)["closed"]).Length==0,"no restoration over live creator records");
+            File.WriteAllLines(file,new[]{meta,exact.Replace("gpt-6.3-astra","codex-auto-review"),paired});
+            var unpricedReview=Part(read(meterFor(),proof),"windows");
+            Assert((int)unpricedReview["reviews"]==1 && (int)unpricedReview["missing"]==1 && unpricedReview["spent"]==null,
+                "unpriced reviews are visible without fabricated prices");
+            Console.WriteLine("PASS idle weeks, retained pairs, corroboration, deduplication, diagnostics and recovery isolation");
             Console.WriteLine("PASS authenticated 1s drift, 32s isolation, delayed snapshots, turn boundaries and closed segments");
             Console.WriteLine("PASS quota-only attribution, exact reset pairs, incremental reads, identity conflicts and weekly continuity");
         }

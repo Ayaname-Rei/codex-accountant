@@ -104,11 +104,14 @@ function quota(w){
                  el('span',w.reset?date(w.reset)+' 重置':'等待首次使用','muted')));
   const hints=[];
   if(w.inferred)hints.push('本期含 '+w.inferred+' 次续聊推断，约 '+usd(w.inferredUsd)+'，仅计入额度估算');
+  if(w.carried)hints.push('其中 '+w.carried+' 次来自本周已核对的 5 小时汇总，约 '+usd(w.carriedUsd));
   if(w.restored)hints.push('原始明细缺失，已从本周结束的 5 小时周期补回 '+w.restored+' 次已核对费用，约 '+usd(w.restoredUsd));
+  if(w.unverified)hints.push('同一续聊轮次另有 '+w.unverified+' 次响应未通过用量或周期核对，未计入估算');
   if(w.capacity==null)hints.push(pct===100?'等待额度百分比变化':'缺少同期已计价费用');
   else if(w.historyCount)hints.push('总额和剩余参考历史周期，本期费用仅统计本地记录');
   else if(used<5)hints.push('消耗较少，百分比取整对估算影响较大');
-  if(w.partial || w.missing)hints.push('部分请求缺价，估值可能偏低');
+  if(w.reviews)hints.push(w.reviews+' 次自动审核没有可用单价，未计入金额');
+  if(w.missing>(w.reviews||0) || (w.partial && w.historyCount))hints.push('部分请求缺价，估值可能偏低');
   if(hints.length)box.append(el('p',hints.join('。'),'detail warn'));
  }else if(w.label && w.capacity!=null){
   box.append(el('p','历史总额约 '+usd(w.capacity)+(w.left==null?'':' · 当时剩余约 '+usd(w.left)),'detail'));

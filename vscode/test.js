@@ -90,6 +90,10 @@ assert.ok(JSON.stringify(controls.limits).includes('2 次续聊推断，约 $1.2
 assert.ok(controls.notes.textContent.includes('两个在线重置时间'));
 listener({data:{...editor,windows:[{...editor.windows[0],minutes:10080,restored:3,restoredUsd:1.25}]}});
 assert.ok(JSON.stringify(controls.limits).includes('补回 3 次已核对费用，约 $1.25'));
+listener({data:{...editor,windows:[{...editor.windows[0],reviews:1,unverified:2},
+    {...editor.windows[0],minutes:10080,inferred:4,inferredUsd:2.5,carried:3,carriedUsd:2}]}});
+for(const text of ['1 次自动审核没有可用单价','2 次响应未通过用量或周期核对','其中 3 次来自本周已核对的 5 小时汇总，约 $2.00'])
+    assert.ok(JSON.stringify(controls.limits).includes(text));
 listener({data:{...editor,periods:[today,{...today,recovered:2},today]}});
 assert.ok(controls.range.textContent.includes('跨端续聊 2 次'));
 listener({data:{...editor,periods:[today,{...today,count:0},today]}});

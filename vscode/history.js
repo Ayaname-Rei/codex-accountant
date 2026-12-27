@@ -1,7 +1,7 @@
 'use strict';
 const {createHash}=require('node:crypto');
 const DAY=86400000, AGE=30*DAY, FRESH=300000;
-const durations=[300,10080];
+const durations=[300,10080], SHORT=300*60000;
 
 // VS Code's extension-local database. Keys are never sent to the dashboard or synced.
 function keyFor(account,distro,scope){
@@ -37,28 +37,39 @@ function turnsFor(store,account,found){
     return [...new Set([...found,...prior.map(r=>r.ref)])].slice(0,8192);
 }
 
-// Remember only pairs observed together in authenticated online reads. Weekly
-// estimates can then retain earlier verified 5h periods after a restart.
+// Keep exact pairs from online reads. An idle 5h countdown can move on
+// every poll. Its provisional values must never push out active periods.
 function pairs(rows,now=Date.now()){
     const unique=new Map();
     for(const row of Array.isArray(rows)?rows:[]){
         const {short,week}=row || {};
         if(![short,week].every(Number.isSafeInteger) || week*1000<=now || week*1000>now+7*DAY ||
             short*1000>now+300*60000 || short<=week-7*86400)continue;
-        unique.set(short+'-'+week,{short,week});
+        const key=short+'-'+week;
+        if(row.idle===true && unique.has(key))continue;
+        unique.set(key,row.idle===true?{short,week,idle:true}:{short,week});
     }
-    return [...unique.values()].slice(-64);
+    const all=[...unique.values()];
+    return all.filter(p=>!p.idle).slice(-256).concat(all.filter(p=>p.idle).slice(-4));
 }
 function windowsQuota(store,account){
     const quota=account.quota;
     if(!quota)return quota;
-    return {...quota,previous:pairs(saved(store,keyFor(account))?.pairs)};
+    const old=saved(store,keyFor(account));
+    const previous=pairs(old?.pairs).map(({short,week})=>({short,week}));
+    // A v4 book may have lost its pairs while idle. Ask the bridge to
+    // corroborate old totals, never treat these timestamps as online pairs.
+    const ended=(Array.isArray(old?.cycles)?old.cycles:[]).map(c=>point(c,quota.at))
+        .filter(c=>c?.minutes===300 && c.inferred && c.remaining===0 &&
+            c.reset<=quota.at && c.reset>quota.at-7*DAY)
+        .slice(0,34).map(({reset,at})=>({reset,at}));
+    return {...quota,previous,ended};
 }
 
 // Only persist numeric totals. In particular, never serialize an RPC response or a session.
 function point(row,now){
     if(!row)return;
-    const {minutes,reset,at,remaining,spent,priced,missing}=row;
+    const {minutes,reset,at,remaining,spent,priced,missing,reviews,unverified}=row;
     if(!durations.includes(minutes) || !Number.isSafeInteger(at) || at>now || at<now-AGE ||
         !Number.isFinite(remaining) || remaining<0 || remaining>100 || !Number.isSafeInteger(reset) ||
         !(reset===0 && remaining===100 || reset>at && reset-at<=minutes*60000))return;
@@ -66,13 +77,19 @@ function point(row,now){
     const {inferred,inferredUsd}=row;
     const included=valid && Number.isSafeInteger(inferred) && inferred>0 && inferred<=priced &&
         Number.isFinite(inferredUsd) && inferredUsd>=0 && inferredUsd<=spent;
+    const {carried,carriedUsd}=row;
+    const fromClosed=included && minutes===10080 && Number.isSafeInteger(carried) && carried>0 && carried<=inferred &&
+        Number.isFinite(carriedUsd) && carriedUsd>0 && carriedUsd<=inferredUsd;
     const {restored,restoredUsd}=row;
     const recovered=valid && minutes===10080 && Number.isSafeInteger(restored) && restored>0 &&
         restored<=priced-(included?inferred:0) && Number.isFinite(restoredUsd) && restoredUsd>0 &&
         restoredUsd+(included?inferredUsd:0)<=spent+1e-8;
     return {minutes,reset,at,remaining,spent:valid?spent:null,priced:valid?priced:0,
         ...(included?{inferred,inferredUsd}:{}),
+        ...(fromClosed?{carried,carriedUsd}:{}),
         ...(recovered?{restored,restoredUsd}:{}),
+        ...(Number.isSafeInteger(reviews) && reviews>0 && reviews<=missing?{reviews}:{}),
+        ...(minutes===300 && included && Number.isSafeInteger(unverified) && unverified>0?{unverified}:{}),
         missing:Number.isSafeInteger(missing) && missing>0?missing:0};
 }
 const capacity=s=>s.spent*100/(100-s.remaining);
@@ -109,36 +126,48 @@ function estimate(snapshot,cycles,now,fromCache){
     const ratio=coverage(snapshot);
     const confidence=total==null?'不足':!fresh || !direct || used<5 || ratio<0.8 || snapshot.inferred || snapshot.restored?'低':
         used>=20 && ratio>=0.95 && snapshot.priced>=30?'较高':'中';
-    const label=(!fresh?'上次记录 · ':'')+method+(snapshot.inferred?' · 含续聊推断':'')+(snapshot.restored?' · 含已核对汇总':'');
+    const label=(!fresh?'上次记录 · ':'')+method+(snapshot.inferred?' · 含续聊推断':'')+(snapshot.restored || snapshot.carried?' · 含已核对汇总':'');
     return {...snapshot,fresh,expired,fromCache,method,label,historyCount,confidence,coverage:ratio,
         historyAt:historyCount?Math.max(...past.map(s=>s.at)):null,
-        partial:!!snapshot.missing || (historyCount>0 && past.some(s=>s.missing)),
+        partial:!!snapshot.missing || !!snapshot.unverified || (historyCount>0 && past.some(s=>s.missing)),
         capacity:total,spent:expired?null:snapshot.spent,
         left:total==null || expired?null:total*remaining/100};
 }
 
-// Use a completed short sample only when the bridge found zero priced
-// creator-matched rows for that segment. The inferred portion is always
-// recomputed from evidence. Never add either a whole period or an old week.
+// Only non-overlapping, exhausted periods with no priced creator rows.
+// Normally the bridge already counted the inferred calls. If all online
+// pairs were evicted, cap the recovery at the previously verified total.
 function restoreClosed(week,raw,old,now){
-    if(!week || week.minutes!==10080 || !raw.online || !raw.fresh || now-week.at>FRESH ||
-        !Array.isArray(raw.closed) || !Array.isArray(old?.cycles) || !week.inferred)return;
+    if(!week || week.minutes!==10080 || week.remaining===100 || !raw.online || !raw.fresh || now-week.at>FRESH ||
+        !Array.isArray(raw.closed) || !Array.isArray(old?.cycles))return;
     const pairsSeen=pairs(old.pairs,now);
-    const duration=300*60000;
-    let through=week.reset-7*DAY,restored=0,restoredUsd=0;
+    let through=week.reset-7*DAY,restored=0,restoredUsd=0,carried=0,carriedUsd=0;
     for(const part of [...raw.closed].sort((a,b)=>a.reset-b.reset)){
-        if(!Number.isSafeInteger(part.reset) || part.reset-duration<through || part.reset>week.at ||
-            !pairsSeen.some(p=>p.week*1000===week.reset && p.short*1000===part.reset))continue;
+        if(!Number.isSafeInteger(part.reset) || part.reset-SHORT<through || part.reset>week.at)continue;
         const past=point(old.cycles.find(c=>c?.minutes===300 && c.reset===part.reset),now);
         // In v4 a positive inference proves both windows were read online.
-        if(!past?.inferred || past.remaining!==0 || past.priced<=past.inferred || past.spent<=past.inferredUsd ||
-            !(part.inferred>=past.inferred && part.inferred<=week.inferred && part.inferredUsd+1e-8>=past.inferredUsd &&
-                part.inferredUsd<=week.inferredUsd+1e-8))continue;
+        if(!past?.inferred || past.remaining!==0 || past.inferredUsd<=0)continue;
+        const seen=pairsSeen.some(p=>p.week*1000===week.reset && p.short*1000===part.reset);
+        if(!seen && part.inferred===0 && part.inferredUsd===0 && part.checkedAt===past.at &&
+            part.checkedWeek===week.reset && Number.isSafeInteger(part.checked) && part.checked>=past.inferred &&
+            Number.isFinite(part.checkedUsd) && part.checkedUsd+1e-8>=past.inferredUsd){
+            carried+=past.inferred;
+            carriedUsd+=past.inferredUsd;
+        }else if(!seen || !week.inferred || !(part.inferred>=past.inferred && part.inferred<=week.inferred &&
+            part.inferredUsd+1e-8>=past.inferredUsd && part.inferredUsd<=week.inferredUsd+1e-8))continue;
         through=part.reset;
-        restored+=past.priced-past.inferred;
-        restoredUsd+=past.spent-past.inferredUsd;
+        if(past.priced>past.inferred && past.spent>past.inferredUsd){
+            restored+=past.priced-past.inferred;
+            restoredUsd+=past.spent-past.inferredUsd;
+        }
     }
-    if(restored)Object.assign(week,{restored,restoredUsd,priced:week.priced+restored,spent:week.spent+restoredUsd});
+    if(carried || restored){
+        week.priced+=carried+restored;
+        week.spent=(week.spent||0)+carriedUsd+restoredUsd;
+        if(carried)Object.assign(week,{carried,carriedUsd,inferred:(week.inferred||0)+carried,
+            inferredUsd:(week.inferredUsd||0)+carriedUsd});
+        if(restored)Object.assign(week,{restored,restoredUsd});
+    }
 }
 
 function calculate(result,old={},now=Date.now()){
@@ -204,7 +233,8 @@ function enrich(result,store,account,distro,onFailure){
         if(account && !distro){
             const observed=windows.filter(w=>w.online && w.fresh && w.reset>0);
             const pair=observed.length===2 && observed[0].at===observed[1].at?
-                [{short:observed[0].reset/1000,week:observed[1].reset/1000}]:[];
+                [{short:observed[0].reset/1000,week:observed[1].reset/1000,
+                    ...(observed[0].remaining===100 && !observed[0].priced?{idle:true}:{})}]:[];
             book.pairs=pairs([...pairs(old?.pairs),...pair]);
             const refs=new Map();
             for(const r of [...retained(old?.turns),...retained(result.matchedTurns)])

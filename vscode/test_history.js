@@ -191,6 +191,66 @@ try{
     for(const book of [{...savedCycle,pairs:[]},{...savedCycle,cycles:[{...ended,remaining:1}]}])
         assert.equal(weeklyValue(apply({},book)).spent,weekNow.spent);
     console.log('PASS closed 5h restoration is bounded, week-specific, idempotent and never adds inferred fees twice');
+    // During an idle gap the server can return "now + 5h" every two minutes.
+    // Such reads used to evict every earlier pair from the same week.
+    const mem=new Map();
+    const polling={get:k=>mem.get(k),async update(k,v){mem.set(k,structuredClone(v));}};
+    function poll(at,short){
+        Date.now=()=>at;
+        enrich({source:'vscode',windows:[short,{...weekNow,at,closed:[]}]},polling,owner);
+    }
+    poll(ended.at,ended);
+    for(let i=0;i<=100;i++){
+        const at=ended.reset+i*120000;
+        poll(at,{...row,at,reset:at+5*hour,remaining:100,online:true});
+    }
+    const seen=windowsQuota(polling,onlineOwner).previous;
+    assert.ok(seen.some(p=>p.short===ended.reset/1000 && p.week===weekNow.reset/1000));
+    assert.ok(seen.length<=5);
+    assert.deepEqual(windowsQuota(polling,{...onlineOwner,userId:'other'}).previous,[]);
+    Date.now=()=>now;
+    console.log('PASS idle polls do not evict verified pairs or mix accounts');
+    const evicted={cycles:[ended],pairs:[]};
+    const audit={reset:ended.reset,checkedAt:ended.at,checkedWeek:weekNow.reset,checked:9,checkedUsd:13.5,
+        inferred:0,inferredUsd:0};
+    const recovered=apply({closed:[audit,audit]},evicted);
+    const total=weeklyValue(recovered);
+    assert.equal(total.spent,37.5);
+    assert.equal(total.priced,26);
+    assert.equal(total.inferred,23);
+    assert.equal(total.inferredUsd,33.25);
+    assert.equal(total.carried,8);
+    assert.equal(total.carriedUsd,12.5);
+    assert.equal(total.restored,3);
+    assert.equal(total.confidence,'低');
+    assert.equal(weeklyValue(apply({closed:[audit]},recovered.book)).spent,total.spent);
+    const idle=weeklyValue(apply({closed:[audit],spent:null,priced:0,inferred:0,inferredUsd:0},evicted));
+    assert.equal(idle.spent,ended.spent);
+    assert.equal(idle.priced,ended.priced);
+    const again=calculate({windows:[]},JSON.parse(JSON.stringify(recovered.book)),now);
+    assert.equal(weeklyValue(again).carried,8);
+    assert.equal(weeklyValue(again).spent,37.5);
+    const lost={get:k=>k===key?evicted:undefined};
+    assert.deepEqual(windowsQuota(lost,onlineOwner).ended,[{reset:ended.reset,at:ended.at}]);
+    assert.deepEqual(windowsQuota(lost,onlineOwner).previous,[]);
+    for(const field of ['accountId','userId','plan','index','bin'])
+        assert.deepEqual(windowsQuota(lost,{...onlineOwner,[field]:'other'}).ended,[]);
+    for(const bad of [{checked:7},{checkedUsd:12.49},{checkedAt:ended.at-1},{checkedWeek:weekNow.reset+1000},
+        {inferred:1},{inferredUsd:0.1},{checked:Infinity},{checkedUsd:Infinity}]){
+        assert.equal(weeklyValue(apply({closed:[{...audit,...bad}]},evicted)).spent,weekNow.spent);
+    }
+    for(const bad of [{online:false},{fresh:false},{remaining:100},{at:now-300001}])
+        assert.equal(weeklyValue(apply({...bad,closed:[audit]},evicted)).spent,weekNow.spent);
+    for(const bad of [{remaining:1},{inferred:0},{inferredUsd:0},{at:ended.at+1}])
+        assert.equal(weeklyValue(apply({closed:[audit]},{cycles:[{...ended,...bad}]})).spent,weekNow.spent);
+    const outside={...weekNow,reset:now+7*day-hour,closed:[{...audit,checkedWeek:now+7*day-hour}]};
+    assert.equal(weeklyValue(apply(outside,evicted)).spent,weekNow.spent);
+    const overlap={...ended,reset:ended.reset+hour,at:ended.at+hour};
+    const secondAudit={...audit,reset:overlap.reset,checkedAt:overlap.at};
+    assert.equal(weeklyValue(apply({closed:[secondAudit,audit]},{cycles:[ended,overlap]})).spent,total.spent);
+    const isolated=calculate({source:'wsl',windows:[{...weekNow,closed:[audit]}]},evicted,now);
+    assert.equal(weeklyValue(isolated).spent,weekNow.spent);
+    console.log('PASS evicted pair recovery requires corroboration, caps totals and survives restart without duplication');
     Date.now=()=>now+5*day;
     assert.deepEqual(windowsQuota(local,onlineOwner).previous,[]);
     console.log('PASS Windows quota migration, inference labels, online pairing, isolation and expiration');
