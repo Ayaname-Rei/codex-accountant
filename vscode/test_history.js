@@ -157,6 +157,63 @@ try{
     assert.match(pair.windows[0].label,/续聊推断/);
     const onlineOwner={...owner,quota:{at:now}};
     assert.deepEqual(windowsQuota(local,onlineOwner).previous,[{short:row.reset/1000,week:(now+4*day)/1000}]);
+    const checks=windowsQuota(local,owner).apiChecks;
+    assert.deepEqual(checks,[{at:now,primary:{windowDurationMins:300,usedPercent:25,resetsAt:row.reset/1000},
+        secondary:{windowDurationMins:10080,usedPercent:25,resetsAt:(now+4*day)/1000},
+        previous:[{short:row.reset/1000,week:(now+4*day)/1000}]}]);
+    for(const field of ['accountId','userId','plan','index','bin'])
+        assert.equal(windowsQuota(local,{...owner,[field]:'other'}),undefined);
+    const oldPair={short:row.reset/1000,week:(now+4*day)/1000};
+    const priorWeek={...matched,minutes:10080,reset:now+4*day};
+    const legacy={pairs:[oldPair],cycles:[matched,priorWeek]};
+    const archive=b=>windowsQuota({get:()=>b},onlineOwner).apiChecks;
+    assert.deepEqual(archive(legacy),checks);
+    for(const b of [{...legacy,pairs:[]},{...legacy,pairs:[{...oldPair,idle:true}]},
+        {...legacy,cycles:[matched,{...priorWeek,at:now-1}]},
+        {...legacy,cycles:[{...matched,inferred:0},priorWeek]},
+        {...legacy,cycles:[matched,{...priorWeek,incomplete:true}]},
+        {...legacy,cycles:[matched,{...priorWeek,reset:priorWeek.reset+1000}]}])
+        assert.deepEqual(archive(b),[]);
+    const boundary=Math.floor((now+28800000)/day)*day-28800000;
+    const before=boundary+hour;
+    const early={...matched,at:before,reset:before+hour};
+    const earlierWeek={...early,minutes:10080};
+    let dayBook={cycles:[early,earlierWeek],pairs:[{short:early.reset/1000,week:earlierWeek.reset/1000}]};
+    const dayStore={get:()=>dayBook,async update(k,b){dayBook=b;}};
+    Date.now=()=>before+2*hour;
+    enrich({source:'vscode',windows:[]},dayStore,owner);
+    assert.equal(windowsQuota(dayStore,onlineOwner).apiChecks.length,1);
+    assert.deepEqual(windowsQuota(dayStore,onlineOwner).previous,[]);
+    Date.now=()=>boundary+day;
+    assert.equal(windowsQuota(dayStore,onlineOwner).apiChecks.length,1);
+    assert.deepEqual(windowsQuota(dayStore,onlineOwner).previous,[]);
+    Date.now=()=>boundary+30*day-1;
+    assert.equal(windowsQuota(dayStore,onlineOwner).apiChecks.length,1);
+    Date.now=()=>boundary+30*day;
+    assert.deepEqual(windowsQuota(dayStore,onlineOwner).apiChecks,[]);
+    enrich({source:'vscode',windows:[]},dayStore,owner);
+    assert.deepEqual(dayBook.pairs,[]);
+    Date.now=()=>now;
+    assert.deepEqual(archive({...legacy,cycles:[],apiReads:migrated.get(key).apiReads}),checks);
+    const read=migrated.get(key).apiReads[0];
+    for(const bad of [{at:now+1},{shortUsed:-1},{weekUsed:101},{short:read.short+1},{week:read.week+1}])
+        assert.deepEqual(archive({cycles:[],pairs:[oldPair],apiReads:[{...read,...bad}]}),[]);
+    const cache={...legacy,cycles:[],apiReads:[{...read,secret:'discard'}]};
+    let sanitized;
+    enrich({source:'vscode',windows:[],apiPeriods:[{inferred:3,usd:77}]},
+        {get:()=>cache,async update(k,b){sanitized=b;}},owner);
+    assert.deepEqual(sanitized.apiReads,[read]);
+    assert.ok(!('apiPeriods' in sanitized));
+    const afterIdle={...priorWeek,at:now,verified:true};
+    const finished={...matched,reset:now-hour,at:now-2*hour};
+    const finishedPair={...oldPair,short:finished.reset/1000};
+    const endedBook={cycles:[finished,afterIdle],pairs:[finishedPair]};
+    assert.deepEqual(archive(endedBook),[{at:now,secondary:checks[0].secondary,previous:[finishedPair]}]);
+    for(const book of [{...endedBook,pairs:[]},{...endedBook,pairs:[{...finishedPair,idle:true}]},
+        {...endedBook,cycles:[afterIdle]},{...endedBook,cycles:[finished,{...afterIdle,verified:false,inferred:0}]},
+        {...endedBook,cycles:[finished,{...afterIdle,reset:priorWeek.reset+1000}]}])
+        assert.deepEqual(archive(book),[]);
+    console.log('PASS API read pairs: same timestamp, closed 5h after idle, partitioning, weekly rollover and 30-day UTC+08 expiration');
     for(const field of ['accountId','userId','plan','index','bin'])
         assert.deepEqual(windowsQuota(local,{...onlineOwner,[field]:'other'}).previous,[]);
     const afterRestart={source:'vscode',windows:[]};
@@ -239,11 +296,23 @@ try{
     }
     const seen=windowsQuota(polling,onlineOwner).previous;
     assert.ok(seen.some(p=>p.short===ended.reset/1000 && p.week===weekNow.reset/1000));
+    const preserved=windowsQuota(polling,owner).apiChecks;
+    assert.ok(preserved.some(c=>c.at===ended.at && c.primary?.resetsAt===ended.reset/1000));
     assert.ok(seen.length<=5);
     assert.deepEqual(windowsQuota(polling,{...onlineOwner,userId:'other'}).previous,[]);
     Date.now=()=>now;
     console.log('PASS idle polls do not evict verified pairs or mix accounts');
     const evicted={cycles:[ended],pairs:[]};
+    const carryWeek={...weekNow,inferred:15,inferredUsd:20,carried:8,carriedUsd:12.50};
+    const archived={cycles:[carryWeek,ended],pairs:[]};
+    assert.deepEqual(archive(archived)[0].parts,[{at:ended.at,reset:ended.reset,inferred:8,inferredUsd:12.50}]);
+    assert.deepEqual(archive({...archived,pairs:savedCycle.pairs})[0].parts,undefined);
+    for(const cycles of [[{...carryWeek,carried:7},ended],[{...carryWeek,carriedUsd:12.51},ended],
+        [carryWeek,{...ended,remaining:1}],[carryWeek,{...ended,drift:1,driftUsd:1}],
+        [carryWeek,{...ended,reset:now+hour}],[carryWeek,{...ended,incomplete:true}],
+        [{...carryWeek,reset:now+7*day-hour},ended],[carryWeek,ended,ended]])
+        assert.deepEqual(archive({cycles,pairs:[]}),[]);
+    console.log('PASS historical API blocks require matching carried counts, amount, time, exhaustion and no duplicate pairs');
     const audit={reset:ended.reset,checkedAt:ended.at,checkedWeek:weekNow.reset,checked:9,checkedUsd:13.5,
         inferred:0,inferredUsd:0};
     const recovered=apply({closed:[audit,audit]},evicted);

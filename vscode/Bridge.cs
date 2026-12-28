@@ -77,7 +77,8 @@ namespace CodexUsageMonitor
             {
                 try
                 {
-                    if(line.Length>1200000)throw new InvalidDataException();
+                    // 8192 turn digests plus 30 days of bounded numeric evidence.
+                    if(line.Length>2000000)throw new InvalidDataException();
                     var request=Ledger.Json.DeserializeObject(line) as Record;
                     if(request==null)throw new InvalidDataException();
                     var account=Ledger.Text(request,"accountId");
@@ -283,6 +284,10 @@ namespace CodexUsageMonitor
             // pair from proximity or combine halves from separate online reads.
             if(!observed.Contains(Tuple.Create(localShort.Reset,localWeek.Reset)))return false;
             var liveShort=OnlineShort(online);
+            // A later verified weekly observation can close a previously
+            // authenticated pair. No synthetic 5h read or new reset pair.
+            if(liveShort==null)return localWeek.Reset==Slot(online,10080).Reset &&
+                localShort.Reset<=online.At.ToUnixTimeSeconds();
             if(liveShort.Reset==0)return localShort.Reset<=online.At.ToUnixTimeSeconds();
             return Math.Abs(localShort.Reset-liveShort.Reset)<=1 ? localShort.Used<=liveShort.Used :
                 localShort.Reset<=online.At.ToUnixTimeSeconds() && localShort.Reset<=liveShort.Reset-300*60+1;
@@ -317,6 +322,136 @@ namespace CodexUsageMonitor
                 weekUsed=localWeek.Used;
             }
             return true;
+        }
+        static HashSet<Tuple<long,long>> PreviousPairs(Record read,long week,int limit=260)
+        {
+            var pairs=new HashSet<Tuple<long,long>>();
+            foreach(var pair in (Ledger.Get(read,"previous") as object[]??new object[0]).OfType<Record>().Take(limit))
+            {
+                long a=Ledger.Number(pair,"short")??0,b=Ledger.Number(pair,"week")??0;
+                if(a>0 && a<4102444800L && b>=week-1 && b<=week+1)pairs.Add(Tuple.Create(a,b));
+            }
+            return pairs;
+        }
+        // One response can belong to both quota windows. Return individual
+        // responses once, before either window adds any historical subtotal.
+        List<UsageAttempt> Infer(QuotaSample sample,HashSet<Tuple<long,long>> observed,
+            IEnumerable<UsageAttempt> candidates,HashSet<string> counted,HashSet<UsageAttempt> drift,
+            Dictionary<string,long> matched)
+        {
+            var rows=new List<UsageAttempt>();
+            foreach(var row in candidates)
+            {
+                if(!MatchesOnline(row,sample,observed) || !counted.Add(row.Response))continue;
+                rows.Add(row);
+                if(matched==null)continue;
+                var key=Reference(row.Thread,row.Turn);
+                long previous;matched.TryGetValue(key,out previous);
+                matched[key]=Math.Max(previous,row.Time.ToUnixTimeMilliseconds());
+            }
+            if(rows.Count<2)return rows;
+            var anchors=new HashSet<UsageAttempt>(rows);
+            foreach(var entry in resumed.Where(p=>p.Value.OtherOwner))
+            {
+                var file=parsed[entry.Key];
+                int left=-1;
+                for(int i=0;i<file.Count;i++)
+                {
+                    if(!anchors.Contains(file[i]))continue;
+                    if(left>=0 && i>left+1 && BoundedDrift(file,left,i,sample,counted))
+                        for(int j=left+1;j<i;j++){
+                            counted.Add(file[j].Response);
+                            if(drift!=null)drift.Add(file[j]);
+                            rows.Add(file[j]);
+                        }
+                    left=i;
+                }
+            }
+            return rows;
+        }
+        sealed class ApiBlock
+        {
+            public long Start,End,At,Count;
+            public decimal Usd;
+        }
+        // The JS ledger has reconciled the old week's carried count and cost
+        // against its exhausted 5h segments. Never allocate a subtotal to rows.
+        void CheckBlocks(Record check,QuotaSample sample,List<UsageAttempt> candidates,
+            List<UsageAttempt> accounted,HashSet<string> counted,List<ApiBlock> blocks)
+        {
+            var week=Slot(sample,10080);
+            foreach(var part in (Ledger.Get(check,"parts") as object[]??new object[0]).OfType<Record>().Take(34))
+            {
+                long end=Ledger.Number(part,"reset")??0,at=Ledger.Number(part,"at")??0;
+                long count=Ledger.Number(part,"inferred")??0;
+                if(end<=0 || end%1000!=0 || end>sample.At.ToUnixTimeMilliseconds() || count<=0)continue;
+                long start=end-18000000;
+                decimal usd;
+                if(start<(week.Reset-7*86400)*1000 || at<start || at>=end ||
+                    !decimal.TryParse(Convert.ToString(Ledger.Get(part,"inferredUsd"),CultureInfo.InvariantCulture),
+                        NumberStyles.Float,CultureInfo.InvariantCulture,out usd) || usd<=0 ||
+                    blocks.Any(b=>b.Start<end && b.End>start))continue;
+                Func<UsageAttempt,bool> within=r=>r.Time.ToUnixTimeMilliseconds()>=start && r.Time.ToUnixTimeMilliseconds()<end;
+                if(accounted.Any(r=>r.Price.HasValue && within(r)) ||
+                    candidates.Any(r=>within(r) && counted.Contains(r.Response)))continue;
+                var ids=new HashSet<string>();
+                decimal total=0;
+                foreach(var row in candidates.Where(within))
+                {
+                    QuotaWindow localShort,localWeek;
+                    if(!Eligible(row,sample,out localShort,out localWeek) || localWeek.Reset!=week.Reset ||
+                        Math.Abs(localShort.Reset-end/1000)>1 ||
+                        ((QuotaSample)row.Post["quotaEvidence"]).At.ToUnixTimeMilliseconds()>at || !ids.Add(row.Response))continue;
+                    total+=row.Price.Value;
+                }
+                if(ids.Count<count || total+.00000001m<usd)continue;
+                counted.UnionWith(ids);
+                blocks.Add(new ApiBlock{Start=start,End=end,At=sample.At.ToUnixTimeMilliseconds(),Count=count,Usd=usd});
+            }
+        }
+        static readonly int[] Ranges={1,7,30};
+        object[] ApiPeriods(Record quota,DateTimeOffset now,DateTimeOffset midnight,bool workspace,
+            Func<UsageAttempt,bool> visible,List<UsageAttempt> selected,List<UsageAttempt> accounted,
+            List<UsageAttempt> candidates,HashSet<string> responses,List<UsageAttempt> inferred,QuotaSample active)
+        {
+            var live=inferred.Where(visible).ToList();
+            var extra=new Dictionary<UsageAttempt,long>();
+            var counted=new HashSet<string>(responses);
+            var checks=new List<Tuple<Record,QuotaSample>>();
+            var blocks=new List<ApiBlock>();
+            long first=midnight.AddDays(-29).ToUnixTimeMilliseconds();
+            foreach(var check in (Ledger.Get(quota,"apiChecks") as object[]??new object[0]).OfType<Record>().Take(96))
+            {
+                long at=Ledger.Number(check,"at")??0;
+                if(at<first || at>now.ToUnixTimeMilliseconds())continue;
+                var sample=new QuotaSample{At=DateTimeOffset.FromUnixTimeMilliseconds(at)};
+                sample.ReadPool("codex",check);
+                var brief=Slot(sample,300);
+                var week=Slot(sample,10080);
+                if(week==null || (brief==null && check.ContainsKey("primary")))continue;
+                if(!workspace && check.ContainsKey("parts"))checks.Add(Tuple.Create(check,sample));
+                if(active!=null && (sample.At>=active.At || Math.Abs(week.Reset-Slot(active,10080).Reset)<=1))continue;
+                var seen=PreviousPairs(check,week.Reset,1024);
+                if(seen.Count==0 || (brief!=null && !seen.Contains(Tuple.Create(brief.Reset,week.Reset))))continue;
+                foreach(var row in Infer(sample,seen,candidates,counted,null,null).Where(visible))extra.Add(row,at);
+            }
+            // Exact responses take priority over every historical subtotal.
+            foreach(var item in checks)
+                CheckBlocks(item.Item1,item.Item2,candidates,accounted,counted,blocks);
+            return Ranges.Select(n=>{
+                var start=midnight.AddDays(1-n);
+                var current=live.Where(r=>r.Time>=start).ToList();
+                var past=extra.Where(p=>p.Key.Time>=start).ToList();
+                var full=blocks.Where(b=>n!=1 && b.Start>=start.ToUnixTimeMilliseconds()).ToList();
+                if(current.Count+past.Count+full.Count==0)return null;
+                long at=current.Count>0?active.At.ToUnixTimeMilliseconds():0;
+                at=Math.Max(at,past.Select(p=>p.Value).Concat(full.Select(b=>b.At)).DefaultIfEmpty(0).Max());
+                decimal direct=selected.Where(r=>r.Time>=start).Sum(r=>r.Price??0);
+                decimal inferredUsd=current.Sum(r=>r.Price.Value)+past.Sum(p=>p.Key.Price.Value);
+                decimal carriedUsd=full.Sum(b=>b.Usd);
+                return (object)new {usd=direct+inferredUsd+carriedUsd,inferred=current.Count+past.Count,inferredUsd,
+                    carried=full.Sum(b=>b.Count),carriedUsd,at,cached=current.Count==0};
+            }).ToArray();
         }
         IEnumerable<MeterFile> Direct(DateTimeOffset now,Dictionary<string,HistoryThread> books)
         {
@@ -547,9 +682,8 @@ namespace CodexUsageMonitor
             var accountRows=account==null?all:all.Concat(otherClients.Where(r=>responses.Add(r.Response))).ToList();
             var keys=new HashSet<string>(folders.Select(Project));
             var workspace=root!=null && keys.Count>0;
-            var selected=all.Where(r=>!r.Uncertain && (!workspace || keys.Contains(books[r.Thread].ProjectKey))).ToList();
-            if(account!=null && all.Count==0 && string.IsNullOrEmpty(warning))
-                warning="近 30 天未找到与此账户和用户匹配的 Windows VS Code 请求。请核对登录信息，使用 Codex 后刷新。";
+            Func<UsageAttempt,bool> visible=r=>!r.Uncertain && (!workspace || keys.Contains(books[r.Thread].ProjectKey));
+            var selected=all.Where(visible).ToList();
             var samples=new List<QuotaSample>();
             var prior=new List<object>();
             var local=root==null?QuotaSample.Load(data):latest;
@@ -589,37 +723,9 @@ namespace CodexUsageMonitor
             {
                 var week=Slot(remote,10080).Reset;
                 var currentShort=OnlineShort(remote);
+                observed=PreviousPairs(quota,week);
                 if(currentShort.Reset>0)observed.Add(Tuple.Create(currentShort.Reset,week));
-                foreach(var pair in (Ledger.Get(quota,"previous") as object[]??new object[0]).OfType<Record>().Take(260))
-                {
-                    long a=Ledger.Number(pair,"short")??0,b=Ledger.Number(pair,"week")??0;
-                    if(a>0 && a<4102444800L && b>=week-1 && b<=week+1)observed.Add(Tuple.Create(a,b));
-                }
-                foreach(var row in candidates)
-                {
-                    if(!MatchesOnline(row,remote,observed) || !responses.Add(row.Response))continue;
-                    inferred.Add(row);
-                    var key=Reference(row.Thread,row.Turn);
-                    long previous;matched.TryGetValue(key,out previous);
-                    matched[key]=Math.Max(previous,row.Time.ToUnixTimeMilliseconds());
-                }
-                var anchors=new HashSet<UsageAttempt>(inferred);
-                foreach(var entry in resumed.Where(p=>p.Value.OtherOwner))
-                {
-                    var file=next[entry.Key];
-                    int left=-1;
-                    for(int i=0;i<file.Count;i++)
-                    {
-                        if(!anchors.Contains(file[i]))continue;
-                        if(left>=0 && i>left+1 && BoundedDrift(file,left,i,remote,responses))
-                            for(int j=left+1;j<i;j++){
-                                responses.Add(file[j].Response);
-                                drift.Add(file[j]);
-                                inferred.Add(file[j]);
-                            }
-                        left=i;
-                    }
-                }
+                inferred=Infer(remote,observed,candidates,responses,drift,matched);
             }
             var windows=new List<object>();
             foreach(var item in samples.SelectMany(s=>s.Windows.Select(win=>new {sample=s,win}))
@@ -711,6 +817,11 @@ namespace CodexUsageMonitor
                     inferred=extra.Count,inferredUsd=extra.Sum(r=>r.Price.Value),
                     spent=value.Count>0?(decimal?)value.Cost:null});
             }
+            // Display only. All three calendar ranges use the same deduplicated evidence.
+            var apiPeriods=account!=null && candidates.Count>0?ApiPeriods(quota,now,new DateTimeOffset(today,zone),
+                workspace,visible,selected,accountRows,candidates,responses,inferred,paired?remote:null):null;
+            if(account!=null && all.Count==0 && (apiPeriods==null || apiPeriods[2]==null) && string.IsNullOrEmpty(warning))
+                warning="近 30 天未找到与此账户和用户匹配的 Windows VS Code 请求。请核对登录信息，使用 Codex 后刷新。";
             var daily=selected.GroupBy(r=>r.Time.ToOffset(zone).Date).ToDictionary(g=>g.Key,g=>g.Sum(r=>r.Total??0));
             var totals=account==null?null:all.Where(r=>!r.Uncertain).GroupBy(r=>r.Time.ToOffset(zone).Date)
                 .Select(g=>new {day=(g.Key-new DateTime(1970,1,1)).Days,tokens=g.Sum(r=>r.Total??0),count=g.Count(),
@@ -719,10 +830,10 @@ namespace CodexUsageMonitor
                 source=account!=null?"vscode":root==null?"desktop":"direct",workspace,gaps,warning,
                 matchedTurns=matched.Select(p=>new { @ref=p.Key,at=p.Value }).ToArray(),
                 available=root!=null || File.Exists(dbPath) || cache.Count>0,
-                windows,prior,daily=totals,at=now.ToUnixTimeMilliseconds(),last=selected.Count==0?(long?)null:selected[0].Time.ToUnixTimeMilliseconds(),
+                windows,prior,apiPeriods,daily=totals,at=now.ToUnixTimeMilliseconds(),last=selected.Count==0?(long?)null:selected[0].Time.ToUnixTimeMilliseconds(),
                 days=Enumerable.Range(0,7).Select(i=>{var d=today.AddDays(i-6);return new {day=d.ToString("MM-dd",CultureInfo.InvariantCulture),
                     tokens=daily.ContainsKey(d)?daily[d]:0};}).ToArray(),
-                periods=new[]{1,7,30}.Select(n=>Summary(selected.Where(r=>r.Time.ToOffset(zone).Date>=today.AddDays(1-n)).ToList(),recovered)).ToArray()
+                periods=Ranges.Select(n=>Summary(selected.Where(r=>r.Time.ToOffset(zone).Date>=today.AddDays(1-n)).ToList(),recovered)).ToArray()
             };
         }
     }

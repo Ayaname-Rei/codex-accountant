@@ -39,23 +39,87 @@ function turnsFor(store,account,found){
 
 // Keep exact pairs from online reads. An idle 5h countdown can move on
 // every poll. Its provisional values must never push out active periods.
-function pairs(rows,now=Date.now()){
+const firstDay=now=>(Math.floor((now+28800000)/DAY)-29)*DAY-28800000;
+function pairs(rows,now=Date.now(),archive=false){
     const unique=new Map();
+    const earliest=archive?firstDay(now):now;
     for(const row of Array.isArray(rows)?rows:[]){
         const {short,week}=row || {};
-        if(![short,week].every(Number.isSafeInteger) || week*1000<=now || week*1000>now+7*DAY ||
-            short*1000>now+300*60000 || short<=week-7*86400)continue;
+        if(![short,week].every(Number.isSafeInteger) || week*1000<=earliest || week*1000>now+7*DAY ||
+            short*1000>now+SHORT || short<=week-7*86400 || (archive && short*1000<=earliest))continue;
         const key=short+'-'+week;
         if(row.idle===true && unique.has(key))continue;
         unique.set(key,row.idle===true?{short,week,idle:true}:{short,week});
     }
     const all=[...unique.values()];
-    return all.filter(p=>!p.idle).slice(-256).concat(all.filter(p=>p.idle).slice(-4));
+    return all.filter(p=>!p.idle).slice(archive?-1024:-256).concat(all.filter(p=>p.idle).slice(-4));
+}
+// The capacity cache keeps only one point per cycle. An idle poll can
+// overwrite the weekly point without leaving a corresponding 5h point.
+// Keep the last active joint read per week, without costs or request IDs.
+function apiReads(rows,now){
+    const weeks=new Map();
+    for(const r of Array.isArray(rows)?rows:[]){
+        if(!r)continue;
+        const {at,short,week,shortUsed,weekUsed}=r;
+        if(![at,short,week].every(Number.isSafeInteger) || at<firstDay(now) || at>now ||
+            short*1000<=at || short*1000>at+SHORT || week*1000<=at || week*1000>at+7*DAY ||
+            ![shortUsed,weekUsed].every(n=>Number.isFinite(n) && n>=0 && n<=100))continue;
+        if(!weeks.has(week) || weeks.get(week).at<at)weeks.set(week,{at,short,week,shortUsed,weekUsed});
+    }
+    return [...weeks.values()].sort((a,b)=>b.at-a.at).slice(0,64);
+}
+// Only an explicitly carried weekly subtotal can attest to evicted pairs.
+// The bridge must still corroborate each entire segment against local usage.
+function carriedParts(w,shorts,previous){
+    if(!w.carried || !w.carriedUsd)return [];
+    const parts=shorts.filter(s=>s.inferred && s.inferredUsd>0 && !s.drift && s.remaining===0 &&
+        s.reset-SHORT>=w.reset-7*DAY && s.reset<=w.at &&
+        !previous.some(p=>Math.abs(p.short*1000-s.reset)<=1000))
+        .sort((a,b)=>a.reset-b.reset);
+    if(parts.some((s,i)=>i && s.reset-SHORT<parts[i-1].reset) ||
+        parts.reduce((n,s)=>n+s.inferred,0)!==w.carried ||
+        Math.abs(parts.reduce((n,s)=>n+s.inferredUsd,0)-w.carriedUsd)>1e-8)return [];
+    return parts.map(({at,reset,inferred,inferredUsd})=>({at,reset,inferred,inferredUsd}));
+}
+function apiChecks(old,now){
+    const previous=pairs(old?.pairs,now,true).filter(p=>!p.idle);
+    const cycles=(Array.isArray(old?.cycles)?old.cycles:[]).map(c=>point(c,now))
+        .filter(c=>c && c.at>=firstDay(now) && !c.incomplete && (c.verified || c.inferred));
+    const shorts=cycles.filter(c=>c.minutes===300);
+    const checks=[];
+    const slot=(windowDurationMins,resetsAt,usedPercent)=>({windowDurationMins,resetsAt,usedPercent});
+    const seen=(week,at)=>previous.filter(p=>Math.abs(p.week-week)<=1 && p.short*1000<=at+SHORT);
+    for(const r of apiReads(old?.apiReads,now)){
+        const group=seen(r.week,r.at);
+        if(group.some(p=>p.short===r.short && p.week===r.week))
+            checks.push({at:r.at,primary:slot(300,r.short,r.shortUsed),secondary:slot(10080,r.week,r.weekUsed),previous:group});
+    }
+    for(const w of cycles.filter(c=>c.minutes===10080)){
+        const group=seen(w.reset/1000,w.at);
+        const check={at:w.at,secondary:slot(10080,w.reset/1000,100-w.remaining)};
+        const s=shorts.find(c=>c.at===w.at && group.some(p=>p.short*1000===c.reset && p.week*1000===w.reset));
+        const parts=carriedParts(w,shorts,group);
+        if(parts.length)check.parts=parts;
+        if(s){
+            check.primary=slot(300,s.reset/1000,100-s.remaining);
+            check.previous=group;
+        }else{
+            // No joint read at w.at. Only an earlier, already observed pair
+            // with a verified, finished short cycle can use the weekly cutoff.
+            check.previous=group.filter(p=>p.week*1000===w.reset && p.short*1000<=w.at &&
+                shorts.some(c=>c.reset<=w.at && Math.abs(c.reset-p.short*1000)<=1000));
+        }
+        if(parts.length || (check.previous.length &&
+            !checks.some(c=>c.at===w.at && c.secondary.resetsAt===w.reset/1000)))checks.push(check);
+    }
+    return checks.sort((a,b)=>b.at-a.at).slice(0,96);
 }
 function windowsQuota(store,account){
     const quota=account.quota;
-    if(!quota)return quota;
     const old=saved(store,keyFor(account));
+    const checks=apiChecks(old,Date.now());
+    if(!quota)return checks.length?{apiChecks:checks}:quota;
     const previous=pairs(old?.pairs).map(({short,week})=>({short,week}));
     // A v4 book may have lost its pairs while idle. Ask the bridge to
     // corroborate old totals, never treat these timestamps as online pairs.
@@ -63,7 +127,7 @@ function windowsQuota(store,account){
         .filter(c=>c?.minutes===300 && c.inferred && !c.drift && c.remaining===0 &&
             c.reset<=quota.at && c.reset>quota.at-7*DAY)
         .slice(0,34).map(({reset,at})=>({reset,at}));
-    return {...quota,previous,ended};
+    return {...quota,previous,ended,apiChecks:checks};
 }
 
 // Only persist numeric totals. In particular, never serialize an RPC response or a session.
@@ -262,7 +326,12 @@ function enrich(result,store,account,distro,onFailure){
             const pair=observed.length===2 && observed[0].at===observed[1].at?
                 [{short:observed[0].reset/1000,week:observed[1].reset/1000,
                     ...(observed[0].remaining===100 && !observed[0].priced?{idle:true}:{})}]:[];
-            book.pairs=pairs([...pairs(old?.pairs),...pair]);
+            const now=Date.now();
+            book.pairs=pairs([...pairs(old?.pairs,now,true),...pair],now,true);
+            const active=pair.length && !pair[0].idle && !observed.some(w=>w.incomplete);
+            const reads=apiReads(old?.apiReads,now);
+            if(active)reads.push({...pair[0],at:observed[0].at,shortUsed:100-observed[0].remaining,weekUsed:100-observed[1].remaining});
+            book.apiReads=apiReads(reads,now);
             const refs=new Map();
             for(const r of [...retained(old?.turns),...retained(result.matchedTurns)])
                 refs.set(r.ref,Math.max(refs.get(r.ref)||0,r.at));

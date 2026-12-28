@@ -83,6 +83,50 @@ console.log('PASS VS Code status bar, local transport, panel data, settings and 
 mode='quota';
 const editor={...data,source:'vscode',account:'te***@example.org · 账户尾号 123456 · PLUS',quotaSeconds:120};
 listener({data:editor});
+tabs[0].onclick();
+const todayApi={usd:1.28,inferred:2,inferredUsd:1.25,at:data.at};
+const apiPeriods=[todayApi,{...todayApi,usd:4.28,carried:4,carriedUsd:3,cached:true},
+    {...todayApi,usd:7.28,inferred:8,inferredUsd:4.25,carried:4,carriedUsd:3}];
+const amount=()=>controls.summary.children[1].children[1].textContent;
+for(let i=0;i<2;i++){
+    listener({data:{...editor,apiPeriods}});
+    assert.equal(amount(),'$1.28');
+    assert.match(controls.summary.children[1].children[2].textContent,/续聊推断 2 次 · \$1\.25/);
+    assert.ok(!controls.apiNote.hidden && controls.apiNote.textContent.includes('明细已计价 1/2'));
+    assert.ok(!controls.apiNote.textContent.includes('历史汇总'));
+    assert.equal(today.usd,.03);
+}
+for(const i of [1,2,1]){
+    tabs[i].onclick();
+    assert.equal(amount(),i===1?'$4.28':'$7.28');
+    assert.ok(!controls.apiNote.hidden && controls.apiNote.textContent.includes('历史汇总 4 次 · $3.00'));
+    assert.equal(controls.apiNote.textContent.includes('上次记录'),i===1);
+    assert.equal(controls.summary.children[1].children[2].textContent.includes('8 次'),i===2);
+}
+tabs[0].onclick();
+listener({data:{...editor,periods:[{...today,priced:0,count:0,usd:null},today,today],apiPeriods:[{...todayApi,cached:true,usd:1.25}]}});
+assert.equal(amount(),'$1.25');
+assert.ok(controls.apiNote.textContent.includes('上次记录') && !controls.message.textContent);
+tabs[1].onclick();
+listener({data:{...editor,apiPeriods:[null,{...apiPeriods[1],inferred:0,inferredUsd:0,usd:3.03}]}});
+assert.equal(amount(),'$3.03');
+assert.match(controls.summary.children[1].children[2].textContent,/含已核对的历史汇总/);
+assert.match(controls.apiNote.textContent,/历史汇总 4 次/);
+tabs[0].onclick();
+for(const source of ['wsl','desktop','direct']){
+    listener({data:{...editor,source,apiPeriods}});
+    assert.equal(amount(),'$0.0300');
+    assert.ok(controls.apiNote.hidden);
+}
+listener({data:{...editor,periods:[{...today,usd:0},{...today,usd:null},today],apiPeriods:[null,null,null]}});
+assert.equal(amount(),'$0.0000');
+tabs[1].onclick();
+assert.equal(amount(),'—');
+tabs[0].onclick();
+listener({data:editor});
+assert.equal(amount(),'$0.0300');
+tabs[1].onclick();
+console.log('PASS API panel: three calendar ranges, separate historical subtotal, zero vs missing, refresh and source isolation');
 assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
 assert.ok(controls.range.textContent.includes('VS Code'));
 listener({data:{...editor,windows:[{...editor.windows[0],inferred:2,inferredUsd:1.25}]}});
@@ -177,3 +221,33 @@ for(const [remoteName,uris] of [['wsl',[uri,{...uri,authority:'wsl+Other'}]],
     }finally{for(const sub of rules)sub?.dispose?.();}
 }
 console.log('PASS mixed WSL and Windows paths never fall back to another reader');
+
+async function todayStatus(){
+    mock.env.remoteName=undefined;
+    mock.workspace.isTrusted=true;
+    mock.workspace.workspaceFolders=[];
+    const owner={accountId:'fake',userId:'fake',index:'D:\\mock',bin:'fake',plan:'example',display:'example'};
+    const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){}});
+    const ctx={...context,AbortController,module:{exports:{}},require:k=>k==='vscode'?mock:
+        k==='node:child_process'?{spawn:()=>child}:k==='./windows'?{read:async()=>owner,turnReader:()=>async()=>[]}:require(k)};
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname,'extension.js'),'utf8'),ctx);
+    const rules=[],storage={get:(key,value)=>value,async update(){}};
+    try{
+        mode='summary';
+        ctx.module.exports.activate({extensionPath:__dirname,extension:{packageJSON:{version:'test'}},
+            subscriptions:rules,globalState:storage,workspaceState:storage});
+        for(const [value,api] of [['summary',todayApi],['cost',todayApi],['quota',todayApi],['summary',null]]){
+            mode=value;
+            await new Promise(resolve=>setImmediate(resolve));
+            assert.ok(child.stdin.read());
+            child.stdout.write(JSON.stringify({...editor,windows:[],apiPeriods:[api,...apiPeriods.slice(1)]})+'\n');
+            if(value==='quota')assert.ok(!bar.text.includes('$1.28'));
+            else assert.ok(bar.text.includes(api?'≈$1.28':'$0.03'));
+            assert.equal(bar.tooltip.includes('含续聊推断 2 次，约 $1.25'),!!api);
+            if(value==='cost')assert.equal(bar.text,'$(pulse) Codex ≈$1.28');
+            if(api)commands.get('codexAccountant.refresh')();
+        }
+        console.log('PASS today API status bar: summary, cost, quota and fresh direct-only result');
+    }finally{for(const sub of rules)sub?.dispose?.();}
+}
+todayStatus().catch(e=>{console.error(e);process.exitCode=1;});

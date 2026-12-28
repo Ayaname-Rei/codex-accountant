@@ -10,7 +10,7 @@ namespace CodexUsageMonitor
     {
         internal void EditorFixture(string id,string folder,long when)
         {
-            Execute("CREATE TABLE threads(id TEXT,tokens_used INTEGER,created_at INTEGER,updated_at INTEGER,archived INTEGER,cwd TEXT,model TEXT,source TEXT);"+
+            Execute("CREATE TABLE IF NOT EXISTS threads(id TEXT,tokens_used INTEGER,created_at INTEGER,updated_at INTEGER,archived INTEGER,cwd TEXT,model TEXT,source TEXT);"+
                 "INSERT INTO threads VALUES("+Sql(id)+",13000,"+when+","+when+",0,"+Sql(folder)+",'gpt-6-sol','vscode');");
         }
     }
@@ -159,7 +159,8 @@ namespace CodexUsageMonitor
                     Convert.ToDecimal(win["driftUsd"])==.2112m && Convert.ToDecimal(win["spent"])==.6336m,
                     "one-second drift between two exact anchors");
             }
-            Assert(((object[])bounded["daily"]).Length==0 && (int)Part(bounded,"periods",2)["count"]==0,"drift is quota only");
+            Assert(((object[])bounded["daily"]).Length==0 && (int)Part(bounded,"periods",2)["count"]==0 &&
+                Part(bounded,"apiPeriods")==null,"drift outside selected project never enters today's amount or ledger");
             var twice=bracket(new[]{middle,drift,middle.Replace("middle","middle2").Replace(now.AddSeconds(-3).ToString("o"),now.AddSeconds(-2).ToString("o")),drift});
             Assert((int)Part(twice,"windows")["drift"]==2 && (int)Part(twice,"windows",1)["priced"]==4,"consecutive drift");
             foreach(var bad in new[]{drift.Replace("12000","12001"),drift.Replace("plus","other"),
@@ -282,7 +283,138 @@ namespace CodexUsageMonitor
                 "unpriced reviews are visible without fabricated prices");
             Console.WriteLine("PASS idle weeks, retained pairs, corroboration, deduplication, diagnostics and recovery isolation");
             Console.WriteLine("PASS authenticated 1s drift, 32s isolation, delayed snapshots, turn boundaries and closed segments");
-            Console.WriteLine("PASS quota-only attribution, exact reset pairs, incremental reads, identity conflicts and weekly continuity");
+            Console.WriteLine("PASS exact reset pairs, incremental reads, identity conflicts and weekly continuity");
+            TodayApi(root,file,changed,exact,paired,proof,now,shortReset,weekReset);
+        }
+        static void TodayApi(string root,string file,string changed,string exact,string paired,string proof,
+            DateTimeOffset clock,long shortReset,long weekReset)
+        {
+            const string project=@"D:\PRIVATE",other=@"D:\other";
+            var day=new DateTimeOffset(clock.UtcDateTime.Date.AddDays(-2).AddHours(16),TimeSpan.Zero);
+            var now=day.AddHours(6);
+            long first=day.AddHours(2).ToUnixTimeSeconds(),last=now.AddHours(2).ToUnixTimeSeconds();
+            long week=first+7*86400;
+            Func<DateTimeOffset,string,string> call=(at,id)=>exact.Replace(clock.AddSeconds(-5).ToString("o"),at.ToString("o")).Replace("resp-id",id);
+            Func<DateTimeOffset,long,long,string> usage=(at,s,w)=>paired.Replace(clock.AddSeconds(-1).ToString("o"),at.ToString("o"))
+                .Replace(shortReset.ToString(),s.ToString()).Replace(weekReset.ToString(),w.ToString());
+            Func<DateTimeOffset,long,long,Record> sample=(at,s,w)=>new Record{{"at",at.ToUnixTimeMilliseconds()},
+                {"primary",new Record{{"windowDurationMins",300},{"usedPercent",20},{"resetsAt",s}}},
+                {"secondary",new Record{{"windowDurationMins",10080},{"usedPercent",4},{"resetsAt",w}}}};
+            var earlier=sample(day.AddHours(1),first,first);
+            var prior=new Record{{"short",first},{"week",first}};
+            earlier["previous"]=new object[]{prior};
+            var online=sample(now,last,week);
+            online["apiChecks"]=new object[]{earlier,earlier};
+            var meter=new EditorBridge(null,root,"PRIVATE-account","PRIVATE-user","plus");
+            Func<Record,string[],Record> read=(q,folders)=>(Record)Ledger.Json.DeserializeObject(
+                Ledger.Json.Serialize(meter.Read(folders,now,q,new[]{proof})));
+            var all=new string[0];
+            File.WriteAllLines(file,new[]{changed,
+                call(day.AddSeconds(-1),"yesterday"),usage(day,first,first),
+                call(day,"midnight"),usage(day.AddSeconds(1),first,first),
+                call(day.AddHours(1),"late-snapshot"),usage(day.AddHours(1).AddSeconds(1),first,first),
+                call(now.AddSeconds(-6),"left"),usage(now.AddSeconds(-5),last,week),
+                call(now.AddSeconds(-4),"middle"),usage(now.AddSeconds(-3),last,week+1),
+                call(now.AddSeconds(-2),"right"),usage(now.AddSeconds(-1),last,week),
+                call(now.AddSeconds(-2),"right"),usage(now.AddSeconds(-1),last,week)});
+            foreach(var folders in new[]{all,new[]{project},all}){
+                var r=read(online,folders);
+                var api=Part(r,"apiPeriods");
+                Assert((int)api["inferred"]==4 && Convert.ToDecimal(api["inferredUsd"])==.8448m &&
+                    Convert.ToDecimal(api["usd"])==.8448m && !(bool)api["cached"],"today only, two weeks, drift and duplicates");
+                foreach(int i in new[]{1,2})Assert((int)Part(r,"apiPeriods",i)["inferred"]==5 &&
+                    Convert.ToDecimal(Part(r,"apiPeriods",i)["usd"])==1.056m,"long ranges include yesterday exactly once");
+                Assert(((object[])r["daily"]).Length==0 && Part(r,"periods")["usd"]==null &&
+                    (int)Part(r,"periods",2)["count"]==0 && (int)Part(r,"windows",1)["priced"]==3,"today isolated from ledger and live quota");
+            }
+            Assert(Part(read(online,new[]{other}),"apiPeriods",2)==null,"project isolation");
+            var offline=read(new Record{{"apiChecks",online["apiChecks"]}},all);
+            Assert((bool)Part(offline,"apiPeriods")["cached"] && (int)Part(offline,"apiPeriods")["inferred"]==1 &&
+                ((object[])offline["windows"]).Length==0 && ((object[])offline["matchedTurns"]).Length==0,"cached check cannot seed quota or turns");
+            earlier["previous"]=new object[0];
+            Assert((int)Part(read(online,all),"apiPeriods")["inferred"]==3,"no pair, no historical inference");
+            earlier["previous"]=new object[]{prior};
+            const string native="44444444-4444-4444-8444-444444444444";
+            using(var db=new Ledger(Path.Combine(root,"state_5.sqlite")))db.EditorFixture(native,other,now.ToUnixTimeSeconds());
+            var header=Ledger.Json.Serialize(new {type="session_meta",payload=new {id=native,originator="VS Code",
+                creator_account_id="PRIVATE-account",creator_user_id="PRIVATE-user"}});
+            File.WriteAllLines(Path.Combine(Path.GetDirectoryName(file),"rollout-2026-12-15T00-00-02-"+native+".jsonl"),
+                new[]{header,call(now,"direct").Replace("11111111-1111-4111-8111-111111111111",native)});
+            var mixed=read(online,all);
+            Assert(Convert.ToDecimal(Part(mixed,"apiPeriods")["usd"])==1.056m &&
+                Convert.ToDecimal(Part(mixed,"apiPeriods",1)["usd"])==1.2672m &&
+                Convert.ToDecimal(Part(mixed,"periods")["usd"])==.2112m &&
+                Convert.ToDecimal(Part(mixed,"daily")["usd"])==.2112m,"direct plus inferred, original daily summary unchanged");
+            Assert(Convert.ToDecimal(Part(read(online,new[]{project}),"apiPeriods")["usd"])==.8448m,"project excludes other direct amounts");
+            Console.WriteLine("PASS today API: UTC+08 midnight, two verified weeks, cutoff, duplicate, drift, workspace, offline and ledger isolation");
+            var lines=new List<string>{changed};
+            var checks=new List<object>();
+            foreach(var offset in new[]{-29,-6}){
+                var edge=day.AddDays(offset);
+                long end=edge.AddHours(1).ToUnixTimeSeconds();
+                var check=sample(edge.AddHours(2),end,end+86400);
+                check.Remove("primary");
+                check["previous"]=new object[]{new Record{{"short",end},{"week",end+86400}}};
+                checks.Add(check);
+                foreach(var delta in new[]{-1,0}){
+                    var at=edge.AddMilliseconds(delta);
+                    lines.Add(call(at,"edge"+offset+"-"+delta));
+                    lines.Add(usage(at,end,end+86400));
+                }
+            }
+            File.WriteAllLines(file,lines);
+            var calendar=new Record{{"apiChecks",checks.ToArray()}};
+            var ranges=read(calendar,all);
+            Assert(Part(ranges,"apiPeriods")==null && (int)Part(ranges,"apiPeriods",1)["inferred"]==1 &&
+                (int)Part(ranges,"apiPeriods",2)["inferred"]==3 &&
+                Convert.ToDecimal(Part(ranges,"apiPeriods",2)["usd"])==.8448m,"closed period, 7 and 30 days inclusive at midnight only");
+            Assert(((object[])ranges["matchedTurns"]).Length==0 && ((object[])ranges["windows"]).Length==0,"closed check is display only");
+            var second=(Record)checks[1];
+            second["at"]=day.AddDays(-6).AddMinutes(30).ToUnixTimeMilliseconds();
+            Assert(Part(read(calendar,all),"apiPeriods",1)==null,"weekly observation cannot confirm a still open unmatched 5h period");
+            Console.WriteLine("PASS API periods: inclusive 7/30 day boundaries, late weekly cutoff, live vs expired and ledger isolation");
+
+            var reset=day.AddDays(-1).AddHours(2);
+            long finish=reset.ToUnixTimeSeconds();
+            var carry=sample(day.AddDays(-1).AddHours(4),finish,finish+86400);
+            carry.Remove("primary");
+            var block=new Record{{"at",reset.AddMinutes(-1).ToUnixTimeMilliseconds()},{"reset",finish*1000},
+                {"inferred",1},{"inferredUsd",.20m}};
+            carry["parts"]=new object[]{block,block};
+            var stored=new Record{{"apiChecks",new object[]{carry,carry}}};
+            var before=reset.AddHours(-3);
+            File.WriteAllLines(file,new[]{changed,call(before,"carry"),usage(before,finish,finish+86400),
+                call(before,"carry"),usage(before,finish,finish+86400)});
+            var restored=read(stored,all);
+            Assert(Part(restored,"apiPeriods")==null && Part(read(stored,new[]{project}),"apiPeriods",2)==null,"no daily or project allocation");
+            foreach(int i in new[]{1,2}){
+                var api=Part(restored,"apiPeriods",i);
+                Assert((int)api["carried"]==1 && (int)api["inferred"]==0 && Convert.ToDecimal(api["usd"])==.4112m &&
+                    Convert.ToDecimal(api["carriedUsd"])==.20m,"bounded whole segment, deduplicated, independent of direct charges");
+            }
+            block["inferred"]=2;
+            Assert(Part(read(stored,all),"apiPeriods",2)==null,"duplicate cannot cover missing count");
+            block["inferred"]=1;block["inferredUsd"]=.22m;
+            Assert(Part(read(stored,all),"apiPeriods",2)==null,"insufficient local fee");
+            block["inferredUsd"]=.20m;
+            block["at"]=before.AddSeconds(-1).ToUnixTimeMilliseconds();
+            Assert(Part(read(stored,all),"apiPeriods",2)==null,"later response cannot corroborate old cost");
+            block["at"]=reset.AddMinutes(-1).ToUnixTimeMilliseconds();
+            carry["previous"]=new object[]{new Record{{"short",finish},{"week",finish+86400}}};
+            var exactWins=Part(read(stored,all),"apiPeriods",2);
+            Assert((int)exactWins["inferred"]==1 && (int)exactWins["carried"]==0,"exact response takes precedence");
+            var boundary=day.AddDays(-6);
+            long ends=boundary.AddHours(2).ToUnixTimeSeconds();
+            var crossing=sample(boundary.AddHours(3),ends,ends+86400);
+            crossing.Remove("primary");
+            block["reset"]=ends*1000;
+            block["at"]=boundary.AddHours(1).ToUnixTimeMilliseconds();
+            crossing["parts"]=new object[]{block};
+            File.WriteAllLines(file,new[]{changed,call(boundary,"crossing"),usage(boundary,ends,ends+86400)});
+            var partial=read(new Record{{"apiChecks",new object[]{crossing}}},all);
+            Assert(Part(partial,"apiPeriods",1)==null && (int)Part(partial,"apiPeriods",2)["carried"]==1,
+                "no partial block at 7 day cutoff");
+            Console.WriteLine("PASS API history: capped count and cost, no partial days, late usage, duplicate rows, overlap or workspace allocation");
         }
         static void Accounts(string root,string data,string file,string id,string project,string call,string limits,DateTimeOffset now)
         {

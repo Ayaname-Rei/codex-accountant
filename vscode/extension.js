@@ -84,12 +84,15 @@ function activate(ctx) {
             const quota=limits.map(w=>label(w.minutes)+' '+Number(w.remaining.toFixed(1))+'%'+
                 (mode==='quota' && w.left!=null?' ≈'+usd(w.left)+(w.historyCount?'*':''):'')).join(' · ');
             const references=state.windows.filter(w=>!w.fresh && w.label && w.capacity!=null);
-            const cost=usd(d.usd);
+            const api=accountMode() && state.apiPeriods?.[0];
+            const cost=api?'≈'+usd(api.usd):usd(d.usd);
             const text=mode==='quota'?(quota || references.map(w=>label(w.minutes)+' 历史总额≈'+usd(w.capacity)).join(' · ') || '额度待更新'):mode==='cost'?cost:
                 [compact(d.tokens)+' tok',cost,quota].filter(Boolean).join(' · ');
             bar.text='$(pulse) Codex '+text;
             bar.tooltip=[...(wsl()?['WSL · '+state.distro+' · '+state.account]:accountMode()?['VS Code · '+state.account]:[]),scope+'今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
-                '请求 '+d.count+' 次，已计价 '+d.priced+' 次',
+                (api?'明细请求 ':'请求 ')+d.count+' 次，已计价 '+d.priced+' 次',
+                ...(api?['含续聊推断 '+api.inferred+' 次，约 '+usd(api.inferredUsd)+
+                    (api.cached?'（上次在线核对）':'')+'，不计入明细和历史账本']:[]),
                 ...limits.map(w=>label(w.minutes)+' 剩余 '+Number(w.remaining.toFixed(1))+'%  ·  '+
                     (w.capacity==null?'等待有效用量':'API 剩余约 '+usd(w.left)+' / 总额约 '+usd(w.capacity))+
                     (w.label?' · '+w.label+(w.historyCount?'（* 含 '+w.historyCount+' 个历史周期）':''):'')+
