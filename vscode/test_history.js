@@ -103,9 +103,56 @@ for(const invalid of [{at:now+1},{remaining:-1},{reset:now-1},{minutes:123},{res
 }
 const state=new Map();
 const store={get:k=>state.get(k),async update(k,v){state.set(k,JSON.parse(JSON.stringify(v)));}};
+function testLedgerDays(){
+    const today=daily[0].day;
+    const savedDays=[0,1,6,7,29,30].map(offset=>({...daily[0],day:today-offset}));
+    const liveDay={day:today,tokens:50,count:1,priced:1,usd:1};
+    const report=(overrides={})=>({source:'vscode',at:now,windows:[],daily:[liveDay],workspace:false,
+        periods:[1,7,30].map(()=>({...liveDay})),days:Array.from({length:30},(_,i)=>({tokens:i===29?50:0})),
+        ...overrides});
+    const run=(changes={},rows=savedDays,who=owner,distro=null)=>{
+        const partition=distro?keyFor(null,'Demo',scope):key;
+        let saved={days:rows};
+        const storage={get:k=>k===partition?saved:undefined,async update(k,v){if(k===partition)saved=v;}};
+        const input=report(changes);
+        enrich(input,storage,who,distro);
+        return input;
+    };
+    const repaired=run();
+    assert.deepEqual(repaired.periods.map(v=>[v.count,v.priced,v.usd,v.tokens]),[[1,1,1,50],[7,5,21,450],[13,9,41,850]]);
+    assert.equal(repaired.ledger.length,5);
+    assert.equal(repaired.periods[2].history.days,4);
+    assert.deepEqual(repaired.days.filter(d=>d.fromLedger).map(d=>d.tokens),[200,200,200,200]);
+    assert.deepEqual(run({},repaired.ledger).periods,repaired.periods);
+    const partial={...liveDay,day:today-6};
+    const incomplete=run({daily:[liveDay,partial],gaps:1});
+    assert.equal(incomplete.periods[1].history.days,1);
+    assert.equal(incomplete.ledger.find(r=>r.day===partial.day).usd,10);
+    for(const field of Object.keys(owner))
+        assert.equal(run({},savedDays,{...owner,[field]:'different'}).periods[2].history,undefined);
+    for(const change of [{workspace:true},{source:'direct'},{source:'desktop'},{daily:null}]){
+        assert.equal(run(change).periods[2].history,undefined);
+    }
+    assert.equal(run({source:'wsl',historyScope:scope},savedDays,null,'Demo').periods[2].usd,41);
+    assert.equal(run({source:'wsl',historyScope:scope},savedDays,null,'Other').periods[2].usd,1);
+    const api={inferred:1,inferredUsd:2,usd:3,coveredDays:[today-6]};
+    const combined=run({apiPeriods:[null,api,{...api,carried:2,carriedUsd:4,usd:7,coveredDays:[today-6,today-7]}]});
+    assert.deepEqual(combined.apiPeriods.map(v=>v?.usd),[undefined,13,27]);
+    assert.equal(combined.periods[2].usd,21);
+    assert.equal(combined.periods[2].history.days,2);
+    assert.equal(run({apiPeriods:[null,null,{usd:7}]}).periods[2].usd,1);
+    const unpriced={...daily[0],day:today-1,priced:0,usd:null};
+    const absent=run({daily:[],periods:[1,7,30].map(()=>({tokens:0,count:0,priced:0,usd:null}))},[unpriced]);
+    assert.equal(absent.periods[2].usd,null);
+    assert.equal(absent.periods[2].tokens,200);
+    assert.equal(run({},[{...unpriced,priced:4,usd:30}]).periods[2].usd,1);
+    assert.equal(run({daily:[]},[daily[0]]).periods[2].usd,1);
+    console.log('PASS closed daily ledger: 7/8 and 30/31 days, restart, partial reads, API overlap, account and workspace isolation');
+}
 const realNow=Date.now();
 Date.now=()=>now;
 try{
+    testLedgerDays();
     const input=structuredClone(source);
     const ref='a'.repeat(128);
     input.matchedTurns=[{ref,at:now,content:'secret'},{ref:'b'.repeat(128),at:now-31*day},{ref:'secret',at:now}];

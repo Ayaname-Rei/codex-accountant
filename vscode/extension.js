@@ -7,6 +7,7 @@ const path = require('node:path');
 const {randomBytes} = require('node:crypto');
 const windows = require('./windows');
 const history = require('./history');
+const archive = require('./archive');
 const id = 'codexAccountant.';
 const config = () => vscode.workspace.getConfiguration('codexAccountant');
 const compact = n => Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(n);
@@ -65,7 +66,7 @@ function activate(ctx) {
     const accountMode=()=>!wsl() && selection==='vscode';
     const automatic=()=>wsl() || accountMode();
     const readTurns=windows.turnReader();
-    let controller,account,activeDistro;
+    let controller,account,activeDistro,archiveRoot,archiveOwner;
     let project = ctx.workspaceState.get('project',false);
     let child, timer, quotaTimer, deadline, panel, state = {loading:true}, busy=false, disposed=false;
     let reads=0, rendered=0, queued=null;
@@ -107,7 +108,7 @@ function activate(ctx) {
     }
     function stop() {
         controller?.abort();
-        controller=account=undefined;
+        controller=account=archiveRoot=archiveOwner=undefined;
         clearTimeout(deadline);
         queued=null;
         busy=false;
@@ -158,6 +159,10 @@ function activate(ctx) {
                 return fail(e instanceof windows.AccountError?e.message:'无法查询 VS Code 账户，请确认官方 Codex 扩展可用并重试。');
             }
         }
+        archiveRoot=!distro && !restricted() && archive.available && request.index;
+        archiveOwner=archiveRoot && accountMode()?{accountId:request.accountId,userId:request.userId,plan:request.plan,
+            threads:new Set(request.turns.map(ref=>ref.slice(0,64)))}:null;
+        if(archiveRoot)request.archives=true;
         if(!child){
             try { child=launchMeter(ctx,distro);activeDistro=distro; }
             catch { return fail('无法启动计量程序，请检查扩展文件。'); }
@@ -171,6 +176,15 @@ function activate(ctx) {
                 if(child!==proc || !busy)return;
                 try {
                     const result=JSON.parse(line);
+                    if(!distro && typeof result.archive==='string'){
+                        const reply=content=>{
+                            if(child===proc && busy)proc.stdin.write(content+'\n');
+                        };
+                        if(!archiveRoot || restricted())reply('!');
+                        else archive.readArchive(archiveRoot,result.archive,archiveOwner).then(
+                            bytes=>reply(bytes.toString('base64')),()=>reply('!'));
+                        return;
+                    }
                     if(distro && wslDistro()!==distro)return reset();
                     if(result.available && result.source!==(distro?'wsl':selection))
                         return fail('计量来源已改变，请重新加载窗口。');

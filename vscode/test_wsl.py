@@ -79,6 +79,22 @@ def fork_cases():
                  cwd='/demo', model='demo')
     assert len(read([main, snap(1), own, snap(2), exact('r2')])[0]) == 2
     assert len(read([main, snap(1), snap(1), snap(2)])[0]) == 2
+    if meter.zstd:
+        path = Mock(suffix='.zst')
+        raw = ('\n'.join([main, own, own, exact('r2')]) + '\n').encode()
+        data = meter.zstd.compress(raw)
+        path.open.side_effect = lambda *_: io.BytesIO(data)
+        assert len(meter.parse_session(path, owner, prices)[0]) == 2
+        assert not meter.parse_session(path, ('other', owner[1], 'plus'), prices)[0]
+        for damaged in (data[:-1], data+data, meter.zstd.compress(raw[:-1]), b'invalid'):
+            path.open.return_value = io.BytesIO(damaged)
+            path.open.side_effect = None
+            try:
+                meter.parse_session(path, owner, prices)
+                raise AssertionError('invalid archive accepted')
+            except OSError:
+                pass
+        print('PASS WSL compressed sessions: owner, duplicate, damaged and incomplete frames')
     with patch.object(Path, 'rglob', return_value=[Path('fixture.jsonl')]), \
             patch.object(Path, 'stat', return_value=SimpleNamespace(st_mtime=1, st_ino=1, st_size=1, st_mtime_ns=1)), \
             patch.object(Path, 'is_symlink', return_value=False), patch.dict(namespace, parse_session=lambda *_: local):
@@ -121,6 +137,15 @@ with patch.dict(namespace, os=fake_os):
     with patch.dict(namespace, identity=lambda _: (owner, label), records=lambda *_: (calls, limits, 0, 0)):
         result = meter.report(home, prices, ["/demo"], now, live, owner)
         assert result["periods"][0]["tokens"] == 1100
+        assert len(result['days']) == 30 and sum(d['tokens'] for d in result['days']) == 1100
+        midnight = (now + meter.ZONE) // meter.DAY * meter.DAY - meter.ZONE
+        offsets = [0, 6, 7, 29]
+        dated = [dict(calls[0], at=midnight - n*meter.DAY) for n in offsets]
+        with patch.dict(namespace, records=lambda *_: (dated, {}, 0, 0)):
+            ranges = meter.report(home, prices, [], now, None, owner)
+            assert [v['count'] for v in ranges['periods']] == [1, 2, 4]
+            for n, value in zip((1, 7, 30), ranges['periods']):
+                assert sum(d['tokens'] for d in ranges['days'][-n:]) == value['tokens']
         assert result["prior"][0]["spent"] == 2 and len(result["historyScope"]) == 64
         assert result["daily"][0]["tokens"] == 2200
         assert result["source"] == "wsl"

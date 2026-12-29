@@ -20,7 +20,7 @@
 
 在 Windows x64 上安装后，点击状态栏查看 Token、费用、近 30 天计量历史以及 5h 与每周额度的 API 等值估算。当期样本不足时，插件会参考过往周期估算总额。离线时可查看上次记录，周期结束后隐藏旧余额。
 
-[0.4.9](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.4.9) 修复了 Windows 今天、近 7 天和近 30 天 API 估值漏计续聊的问题。三个周期都按 UTC+08 的响应完成日期统计，面板单列核对通过的续聊笔数和金额。仅在全部工作区的近 7 天和近 30 天估值中，插件还可补入完整落在统计范围内、经复核且不重复的历史汇总。请求明细和每日账本仍按原归属统计。升级后请重新加载窗口。
+[0.4.10](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.4.10) 修复了旧会话压缩后近 30 天用量漏计的问题。支持用运行时自带的 Zstandard 读取压缩记录。当前账户全部工作区缺失整天明细时，近 7 天和近 30 天概览可用日账本补回已结束日期的用量，并标明来源。Token 图表随统计周期切换，5 小时与每周额度仍按账户当前周期展示。升级后请重新加载窗口。
 
 Windows 本地与各 Remote - WSL 发行版分别统计当前账户，独立保存用量和估值样本，无需运行桌面监控。Windows 支持官方扩展内置的 Codex 和用户通过 `chatgpt.cliExecutable` 指定的本地程序。桌面账本和本机目录仍可手动选择。两种账户模式在受限窗口暂停，默认每 2 分钟在线查询额度。将 `codexAccountant.quotaRefreshSeconds` 设为 `0` 可关闭自动查询。
 

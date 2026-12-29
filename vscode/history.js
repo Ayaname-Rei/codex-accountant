@@ -300,7 +300,7 @@ function calculate(result,old={},now=Date.now()){
     }
     windows.sort((a,b)=>a.minutes-b.minutes);
     const days=new Map();
-    const today=Math.floor((now+28800000)/DAY);
+    const today=Math.floor(((result.at ?? now)+28800000)/DAY);
     for(const rows of [old?.days,result.daily]){
         if(!Array.isArray(rows))continue;
         for(const row of rows){
@@ -309,10 +309,51 @@ function calculate(result,old={},now=Date.now()){
             if(!Number.isInteger(day) || day>today || day<=today-30 ||
                 ![tokens,count,priced].every(v=>Number.isSafeInteger(v) && v>=0) ||
                 !(usd===null || (Number.isFinite(usd) && usd>=0)))continue;
+            // A partial rescan of an archived day must not erase the last
+            // complete ledger entry. Never sum two snapshots of one date.
+            const savedDay=days.get(day);
+            if(day<today && savedDay && (result.gaps || result.unavailable) &&
+                count<savedDay.count && priced<=savedDay.priced && tokens<=savedDay.tokens)continue;
             days.set(day,{day,tokens,count,priced,usd});
         }
     }
     return {windows,book:{cycles,last,days:[...days.values()].sort((a,b)=>b.day-a.day)}};
+}
+
+// Closed daily rows contain direct usage only, without workspace, model or
+// response IDs. Never distribute them across projects or add two partial days.
+function includeLedgerDays(result,days){
+    if(result.workspace || !Array.isArray(result.daily) || !Array.isArray(result.periods) ||
+        !Number.isSafeInteger(result.at) || !['vscode','wsl'].includes(result.source))return;
+    const today=Math.floor((result.at+28800000)/DAY);
+    const scanned=new Set(result.daily.map(r=>r?.day));
+    const covered=new Set();
+    for(const api of result.apiPeriods || []){
+        if(!api)continue;
+        if(!Array.isArray(api.coveredDays))return;
+        for(const day of api.coveredDays)covered.add(day);
+    }
+    const missing=days.filter(r=>r.day<today && r.day>today-30 && !scanned.has(r.day) &&
+        r.count>0 && r.priced<=r.count && (r.priced?r.usd!=null:r.usd==null || r.usd===0) &&
+        !(r.priced && covered.has(r.day)));
+    if(!missing.length)return;
+    for(const r of missing){
+        const bar=result.days?.[result.days.length-1-(today-r.day)];
+        if(bar){bar.tokens=r.tokens;bar.fromLedger=true;}
+    }
+    for(const [i,n] of [[1,7],[2,30]]){
+        const v=result.periods[i];
+        const rows=missing.filter(r=>r.day>today-n);
+        if(!v || !rows.length)continue;
+        const sum=k=>rows.reduce((total,r)=>total+(r[k]??0),0);
+        const money=n=>Number(n.toFixed(12));
+        const count=sum('count'),tokens=sum('tokens'),priced=sum('priced'),usd=money(sum('usd'));
+        const history={days:rows.length,count,tokens,priced,usd:priced?usd:null};
+        result.periods[i]={...v,history,count:v.count+count,tokens:v.tokens+tokens,priced:v.priced+priced,
+            usd:v.priced+priced?money((v.usd??0)+usd):null};
+        const api=result.apiPeriods?.[i];
+        if(api)result.apiPeriods[i]={...api,usd:money(api.usd+usd)};
+    }
 }
 
 function enrich(result,store,account,distro,onFailure){
@@ -339,6 +380,8 @@ function enrich(result,store,account,distro,onFailure){
         }
         result.windows=windows;
         result.ledger=book.days;
+        // Use only this exact account partition, never a migration fallback.
+        if(key && store.get(key))includeLedgerDays(result,book.days);
         if(key && !result.updating && JSON.stringify(old)!==JSON.stringify(book)){
             store.update(key,book).catch(()=>{result.storageFailed=true;onFailure?.();});
         }

@@ -369,6 +369,8 @@ namespace CodexUsageMonitor
                 (int)Part(ranges,"apiPeriods",2)["inferred"]==3 &&
                 Convert.ToDecimal(Part(ranges,"apiPeriods",2)["usd"])==.8448m,"closed period, 7 and 30 days inclusive at midnight only");
             Assert(((object[])ranges["matchedTurns"]).Length==0 && ((object[])ranges["windows"]).Length==0,"closed check is display only");
+            Assert(((object[])Part(ranges,"apiPeriods",1)["coveredDays"]).Length==1 &&
+                ((object[])Part(ranges,"apiPeriods",2)["coveredDays"]).Length==3,"calendar days covered by verified charges");
             var second=(Record)checks[1];
             second["at"]=day.AddDays(-6).AddMinutes(30).ToUnixTimeMilliseconds();
             Assert(Part(read(calendar,all),"apiPeriods",1)==null,"weekly observation cannot confirm a still open unmatched 5h period");
@@ -387,6 +389,7 @@ namespace CodexUsageMonitor
                 call(before,"carry"),usage(before,finish,finish+86400)});
             var restored=read(stored,all);
             Assert(Part(restored,"apiPeriods")==null && Part(read(stored,new[]{project}),"apiPeriods",2)==null,"no daily or project allocation");
+            Assert(((object[])Part(restored,"apiPeriods",1)["coveredDays"]).Length==2,"historical block covers both calendar dates");
             foreach(int i in new[]{1,2}){
                 var api=Part(restored,"apiPeriods",i);
                 Assert((int)api["carried"]==1 && (int)api["inferred"]==0 && Convert.ToDecimal(api["usd"])==.4112m &&

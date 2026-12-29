@@ -14,6 +14,8 @@ try {
     if ($LASTEXITCODE) {throw 'Windows account tests failed'}
     & node vscode/test_history.js
     if ($LASTEXITCODE) {throw 'Quota history tests failed'}
+    & node vscode/test_archive.js "$out/CodexMeter.exe"
+    if ($LASTEXITCODE) {throw 'Compressed metering tests failed'}
     & python -I -B -S vscode/test_wsl.py
     if ($LASTEXITCODE) {throw 'WSL metering tests failed'}
     $null=New-Item -ItemType Directory -Force -Path dist
@@ -22,6 +24,7 @@ try {
         'package.json'='vscode/package.json'
         'extension.js'='vscode/extension.js'
         'windows.js'='vscode/windows.js'
+        'archive.js'='vscode/archive.js'
         'history.js'='vscode/history.js'
         'wsl_meter.py'='vscode/wsl_meter.py'
         'panel.html'='vscode/panel.html'

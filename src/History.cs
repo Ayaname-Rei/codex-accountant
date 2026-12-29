@@ -324,7 +324,7 @@ namespace CodexUsageMonitor
                 ReadMeter(input,item,end);
             }
         }
-        private void ReadMeter(Stream input,HistoryThread item,long end)
+        internal void ReadMeter(Stream input,HistoryThread item,long end)
         {
                 var block=new byte[65536];
                 var prefix=new byte[65536];

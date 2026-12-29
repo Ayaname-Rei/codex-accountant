@@ -27,15 +27,30 @@ assert.equal(request,'ready');
 const today={tokens:2300,input:2000,cached:1600,output:300,priced:1,count:2,usd:.03,
     calls:[{model:'<img>',speed:null,first:null}],models:[{name:'test',tokens:2300,count:2,usd:.03}]};
 const data={source:'desktop',periods:[today,{...today,count:12},today],available:true,at:Date.now(),
-    days:Array.from({length:7},()=>({tokens:1,day:'12-12'})),windows:[{minutes:300,remaining:60,at:Date.now(),reset:Date.now()+3600000,fresh:true,capacity:10,left:6,spent:4,priced:1,missing:1},
+    days:Array.from({length:30},(_,i)=>({tokens:({0:7,22:5,23:3,29:2})[i]||0,day:'12-'+String(i+1).padStart(2,'0')})),windows:[{minutes:300,remaining:60,at:Date.now(),reset:Date.now()+3600000,fresh:true,capacity:10,left:6,spent:4,priced:1,missing:1},
         {minutes:10080,remaining:33,fresh:false,capacity:999,left:333}]};
 listener({data});
 assert.equal(controls.summary.children.length,4);
-assert.equal(controls.bars.children.length,7);
+assert.equal(controls.bars.children.length,1);
 assert.equal(controls.limits.children.length,2);
 assert.ok(JSON.stringify(controls.limits).includes('$6.00'));
 assert.ok(!JSON.stringify(controls.limits).includes('$333'));
+function checkChart(tab,bars,total,start){
+    tab.onclick();
+    assert.equal(controls.bars.children.length,bars);
+    assert.equal(controls.total.textContent,'合计 '+total);
+    assert.ok(controls.chartTitle.textContent.includes(start));
+    assert.ok(JSON.stringify(controls.limits).includes('$6.00'));
+}
+for(const i of [2,1,0,1,2,1])
+    checkChart(tabs[i],[1,7,30][i],[2,5,17][i],['12-30','12-24','12-01'][i]);
+tabs[2].onclick();
+assert.match(controls.rangeNote.textContent,/较早 23 天/);
+listener({data:{...data,periods:[today,today,{...today,usd:.030001}]}});
+assert.match(controls.rangeNote.textContent,/显示精度/);
+listener({data});
 tabs[1].onclick();
+assert.ok(controls.rangeNote.hidden && !controls.rangeNote.textContent);
 assert.equal(controls.summary.children[2].children[1].textContent,'12');
 controls.refresh.onclick();
 assert.equal(request,'refresh');
@@ -99,6 +114,7 @@ for(let i=0;i<2;i++){
 for(const i of [1,2,1]){
     tabs[i].onclick();
     assert.equal(amount(),i===1?'$4.28':'$7.28');
+    assert.ok(controls.rangeNote.hidden);
     assert.ok(!controls.apiNote.hidden && controls.apiNote.textContent.includes('历史汇总 4 次 · $3.00'));
     assert.equal(controls.apiNote.textContent.includes('上次记录'),i===1);
     assert.equal(controls.summary.children[1].children[2].textContent.includes('8 次'),i===2);
@@ -125,7 +141,16 @@ assert.equal(amount(),'—');
 tabs[0].onclick();
 listener({data:editor});
 assert.equal(amount(),'$0.0300');
+const recalled={...today,usd:10.03,priced:3,count:5,tokens:2500,history:{days:1,tokens:200,count:3,priced:2,usd:10}};
+listener({data:{...editor,periods:[today,today,recalled],apiPeriods:[null,null,{...todayApi,usd:11.28}]}});
+tabs[2].onclick();
+assert.equal(amount(),'$11.28');
+assert.equal(controls.summary.children[2].children[1].textContent,'5');
+assert.match(controls.ledgerNote.textContent,/补入 1 天.*3 次请求.*200 Token.*\$10.00/);
+assert.ok(!controls.ledgerNote.hidden);
 tabs[1].onclick();
+assert.ok(controls.ledgerNote.hidden && !controls.ledgerNote.textContent);
+assert.equal(amount(),'$0.0300');
 console.log('PASS API panel: three calendar ranges, separate historical subtotal, zero vs missing, refresh and source isolation');
 assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
 assert.ok(controls.range.textContent.includes('VS Code'));
@@ -228,8 +253,14 @@ async function todayStatus(){
     mock.workspace.workspaceFolders=[];
     const owner={accountId:'fake',userId:'fake',index:'D:\\mock',bin:'fake',plan:'example',display:'example'};
     const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){}});
+    const reader={available:true,async readArchive(root,path,account){
+        assert.equal(root,owner.index);
+        assert.equal(account.userId,owner.userId);
+        if(path==='bad')throw Error();
+        return Buffer.from('meter records only');
+    }};
     const ctx={...context,AbortController,module:{exports:{}},require:k=>k==='vscode'?mock:
-        k==='node:child_process'?{spawn:()=>child}:k==='./windows'?{read:async()=>owner,turnReader:()=>async()=>[]}:require(k)};
+        k==='node:child_process'?{spawn:()=>child}:k==='./archive'?reader:k==='./windows'?{read:async()=>owner,turnReader:()=>async()=>[]}:require(k)};
     vm.runInNewContext(fs.readFileSync(path.join(__dirname,'extension.js'),'utf8'),ctx);
     const rules=[],storage={get:(key,value)=>value,async update(){}};
     try{
@@ -239,7 +270,13 @@ async function todayStatus(){
         for(const [value,api] of [['summary',todayApi],['cost',todayApi],['quota',todayApi],['summary',null]]){
             mode=value;
             await new Promise(resolve=>setImmediate(resolve));
-            assert.ok(child.stdin.read());
+            assert.ok(JSON.parse(child.stdin.read()).archives);
+            for(const archive of ['ok','bad']){
+                child.stdout.write(JSON.stringify({archive})+'\n');
+                await new Promise(resolve=>setImmediate(resolve));
+                const reply=child.stdin.read().toString().trim();
+                assert.equal(reply,archive==='bad'?'!':Buffer.from('meter records only').toString('base64'));
+            }
             child.stdout.write(JSON.stringify({...editor,windows:[],apiPeriods:[api,...apiPeriods.slice(1)]})+'\n');
             if(value==='quota')assert.ok(!bar.text.includes('$1.28'));
             else assert.ok(bar.text.includes(api?'≈$1.28':'$0.03'));

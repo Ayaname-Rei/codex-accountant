@@ -55,6 +55,18 @@ namespace CodexUsageMonitor
         Prices prices;
         QuotaSample latest;
         int gaps,unknown;
+        bool archives;
+        // One request at a time on the existing private extension pipe.
+        // A failed decode never contributes partial rows or quota evidence.
+        byte[] Archive(string path)
+        {
+            if(!archives)return null;
+            Console.WriteLine(Ledger.Json.Serialize(new {archive=path}));
+            var line=Console.ReadLine();
+            if(string.IsNullOrEmpty(line) || line=="!" || line.Length>45000000)return null;
+            try{return Convert.FromBase64String(line);}
+            catch(FormatException){return null;}
+        }
         static string Stamp(string path)
         {
             var f=new FileInfo(path);
@@ -98,6 +110,7 @@ namespace CodexUsageMonitor
                         var home=account!=null?null:Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CodexUsageMonitor","Data");
                         reader=new EditorBridge(home,dir,account,user,plan);
                     }
+                    reader.archives=dir!=null && object.Equals(Ledger.Get(request,"archives"),true);
                     var keys=(Ledger.Get(request,"folders") as object[]??new object[0]).OfType<string>();
                     var turns=(Ledger.Get(request,"turns") as object[]??new object[0]).OfType<string>();
                     Console.WriteLine(Ledger.Json.Serialize(reader.Read(keys,DateTimeOffset.UtcNow,Ledger.Get(request,"quota") as Record,turns)));
@@ -146,12 +159,13 @@ namespace CodexUsageMonitor
             }
         }
         // Only inspect the first record. No inference from filenames, cwd, email or conversation text.
-        bool? Owned(string path,string id,out Session session)
+        bool? Owned(string path,string id,out Session session,byte[] archive=null)
         {
             session=new Session();
             try
             {
-                using(var stream=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+                using(var stream=archive==null?(Stream)File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete):
+                    new MemoryStream(archive,false))
                 using(var input=new StreamReader(stream,Encoding.UTF8))
                 {
                     var line=new StringBuilder();
@@ -449,8 +463,13 @@ namespace CodexUsageMonitor
                 decimal direct=selected.Where(r=>r.Time>=start).Sum(r=>r.Price??0);
                 decimal inferredUsd=current.Sum(r=>r.Price.Value)+past.Sum(p=>p.Key.Price.Value);
                 decimal carriedUsd=full.Sum(b=>b.Usd);
+                // Old daily totals have no response IDs. Keep any day touched
+                // by supplementary charges out of the daily fallback.
+                Func<long,long> day=ms=>(ms+28800000)/86400000;
+                var coveredDays=current.Concat(past.Select(p=>p.Key)).Select(r=>day(r.Time.ToUnixTimeMilliseconds()))
+                    .Concat(full.SelectMany(b=>new[]{day(b.Start),day(b.End-1)})).Distinct().OrderBy(d=>d).ToArray();
                 return (object)new {usd=direct+inferredUsd+carriedUsd,inferred=current.Count+past.Count,inferredUsd,
-                    carried=full.Sum(b=>b.Count),carriedUsd,at,cached=current.Count==0};
+                    carried=full.Sum(b=>b.Count),carriedUsd,coveredDays,at,cached=current.Count==0};
             }).ToArray();
         }
         IEnumerable<MeterFile> Direct(DateTimeOffset now,Dictionary<string,HistoryThread> books)
@@ -466,7 +485,9 @@ namespace CodexUsageMonitor
                 if(!paths.TryGetValue(t.Id,out parts)){if(t.Total>0 && account==null)gaps++;continue;}
                 foreach(var path in parts)
                 {
-                    if(path.EndsWith(".zst",StringComparison.OrdinalIgnoreCase)){gaps++;continue;}
+                    bool compressed=path.EndsWith(".zst",StringComparison.OrdinalIgnoreCase);
+                    if(compressed && !archives){gaps++;continue;}
+                    byte[] content=null;
                     seen.Add(path);
                     var f=new FileInfo(path);
                     // Use one metadata snapshot for both the read limit and the
@@ -479,7 +500,10 @@ namespace CodexUsageMonitor
                     {
                         Tuple<string,bool?,Session> match;
                         if(!ownership.TryGetValue(path,out match) || match.Item1!=stamp)
-                            ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id,out session),session);
+                        {
+                            if(compressed && (content=Archive(path))==null){gaps++;continue;}
+                            ownership[path]=match=Tuple.Create(stamp,Owned(path,t.Id,out session,content),session);
+                        }
                         if(!match.Item2.HasValue){unknown++;live.Remove(path);ownership.Remove(path);continue;}
                         session=match.Item3;
                         // A creator mismatch is never a ledger match. Inspect only
@@ -492,7 +516,8 @@ namespace CodexUsageMonitor
                     MeterFile file;
                     if(!live.TryGetValue(path,out file) || file.Stamp!=stamp)
                     {
-                        if(file==null || end<=file.Offset || !file.Stamp.StartsWith(prefix,StringComparison.Ordinal))
+                        if(compressed && content==null && (content=Archive(path))==null){gaps++;continue;}
+                        if(compressed || file==null || end<=file.Offset || !file.Stamp.StartsWith(prefix,StringComparison.Ordinal))
                         {
                             file=new MeterFile();
                             if(session!=null){
@@ -508,7 +533,11 @@ namespace CodexUsageMonitor
                                 if(cycles!=null)snapshots[file]=cycles;
                             }
                         }
-                        file.Append(path,t,end,null);
+                        if(compressed)
+                        {
+                            using(var stream=new MemoryStream(content,false))file.ReadMeter(stream,t,content.Length);
+                        }
+                        else file.Append(path,t,end,null);
                         file.Stamp=stamp;
                         live[path]=file;
                         parsed.Remove(file);
@@ -821,17 +850,17 @@ namespace CodexUsageMonitor
             var apiPeriods=account!=null && candidates.Count>0?ApiPeriods(quota,now,new DateTimeOffset(today,zone),
                 workspace,visible,selected,accountRows,candidates,responses,inferred,paired?remote:null):null;
             if(account!=null && all.Count==0 && (apiPeriods==null || apiPeriods[2]==null) && string.IsNullOrEmpty(warning))
-                warning="近 30 天未找到与此账户和用户匹配的 Windows VS Code 请求。请核对登录信息，使用 Codex 后刷新。";
+                warning="近 30 天没有可读取的 Windows VS Code 请求明细。请核对登录信息，使用 Codex 后刷新。";
             var daily=selected.GroupBy(r=>r.Time.ToOffset(zone).Date).ToDictionary(g=>g.Key,g=>g.Sum(r=>r.Total??0));
             var totals=account==null?null:all.Where(r=>!r.Uncertain).GroupBy(r=>r.Time.ToOffset(zone).Date)
                 .Select(g=>new {day=(g.Key-new DateTime(1970,1,1)).Days,tokens=g.Sum(r=>r.Total??0),count=g.Count(),
                     priced=g.Count(r=>r.Price.HasValue),usd=g.Any(r=>r.Price.HasValue)?g.Sum(r=>r.Price):null}).ToArray();
             return new {
-                source=account!=null?"vscode":root==null?"desktop":"direct",workspace,gaps,warning,
+                source=account!=null?"vscode":root==null?"desktop":"direct",workspace,gaps,warning,unavailable,
                 matchedTurns=matched.Select(p=>new { @ref=p.Key,at=p.Value }).ToArray(),
                 available=root!=null || File.Exists(dbPath) || cache.Count>0,
                 windows,prior,apiPeriods,daily=totals,at=now.ToUnixTimeMilliseconds(),last=selected.Count==0?(long?)null:selected[0].Time.ToUnixTimeMilliseconds(),
-                days=Enumerable.Range(0,7).Select(i=>{var d=today.AddDays(i-6);return new {day=d.ToString("MM-dd",CultureInfo.InvariantCulture),
+                days=Enumerable.Range(0,30).Select(i=>{var d=today.AddDays(i-29);return new {day=d.ToString("MM-dd",CultureInfo.InvariantCulture),
                     tokens=daily.ContainsKey(d)?daily[d]:0};}).ToArray(),
                 periods=Ranges.Select(n=>Summary(selected.Where(r=>r.Time.ToOffset(zone).Date>=today.AddDays(1-n)).ToList(),recovered)).ToArray()
             };

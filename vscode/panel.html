@@ -22,12 +22,16 @@ section{margin-top:22px}.grid{display:grid;grid-template-columns:repeat(auto-fit
 strong{font-weight:600}.accent{color:var(--accent)}.warn{color:var(--vscode-editorWarning-foreground)}
 #summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr));gap:12px;margin:16px 0}
 #bars{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;margin:14px 0 0;text-align:center}
+#bars.single{grid-template-columns:minmax(48px,100px);justify-content:center}
+#bars.month{grid-template-columns:repeat(10,minmax(0,1fr));row-gap:15px}
+#bars .archived svg{fill:var(--vscode-charts-orange)}
+@media(max-width:620px){#bars.month{grid-template-columns:repeat(5,minmax(0,1fr))}}
 #bars div{display:flex;flex-direction:column;justify-content:flex-end;gap:5px;font-size:11px}
 svg{display:block;width:100%;height:62px;fill:var(--accent)}#bars div:last-child svg{fill:var(--mint)}
 .dollars{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:14px 0}
 .dollars strong{display:block;font-size:clamp(15px,2.2vw,21px);overflow-wrap:anywhere}
 .dollars>div:last-child strong{color:var(--mint)}
-#quotaInfo{margin-bottom:10px;align-items:baseline}
+#quotaInfo{margin:22px 0 10px;align-items:baseline}
 .quota{font-size:20px;font-weight:600}progress{appearance:none;height:6px;border:none;width:100%;display:block;margin:12px 0}
 progress::-webkit-progress-bar{background:color-mix(in srgb,var(--vscode-foreground) 15%,transparent);border-radius:8px}
 progress::-webkit-progress-value{background:var(--mint);border-radius:8px}
@@ -45,10 +49,12 @@ footer{margin-top:20px;line-height:1.8}#message{margin-top:13px}
 <main hidden>
 <div class="row"><h2 id="range">用量概览</h2><nav class="tabs" aria-label="统计周期"><button>今天</button><button>近 7 天</button><button>近 30 天</button></nav></div>
 <div id="summary"></div>
+<p id="rangeNote" class="muted" hidden></p>
 <p id="apiNote" class="muted" hidden></p>
-<div class="row" id="quotaInfo"><h2>账户额度 · API 等效金额</h2><small id="poll"></small></div>
+<p id="ledgerNote" class="muted" hidden></p>
+<section class="card"><div class="row"><h2 id="chartTitle">Token 用量</h2><span class="muted" id="total"></span></div><div id="bars"></div></section>
+<div class="row" id="quotaInfo"><h2>当前账户额度 · 不随统计周期切换</h2><small id="poll"></small></div>
 <div class="grid" id="limits"></div>
-<section class="card"><div class="row"><h2>近 7 天 Token</h2><span class="muted" id="total"></span></div><div id="bars"></div></section>
 <details id="history" hidden><summary>本地计量历史 · 全部工作区 · 近 30 天</summary><div id="ledger" class="table"></div></details>
 <section><h2>模型用量</h2><div id="models" class="table"></div></section>
 <section><h2>最近请求</h2><div id="calls" class="table"></div></section>
@@ -59,7 +65,9 @@ const vscode=acquireVsCodeApi();
 const $=id=>document.getElementById(id);
 const localNotes=$('notes').textContent;
 const tabs=[...document.querySelectorAll('.tabs button')];
-let range=vscode.getState()?.range||0, data;
+const ranges=[1,7,30],names=['今日','近 7 天','近 30 天'];
+const initial=vscode.getState()?.range;
+let range=[0,1,2].includes(initial)?initial:0, data;
 const num=n=>n==null?'—':n.toLocaleString('en-US');
 const compact=n=>Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:1}).format(n);
 const usd=n=>n==null?'—':'$'+(n>0 && n<.0001?'<0.0001':n.toFixed(n<1?4:2));
@@ -72,7 +80,7 @@ function el(tag,txt,cls){
 }
 function row(a,b){const r=el('div',null,'row');r.append(a,b);return r}
 function table(id,head,rows){
- if(!rows.length){$(id).replaceChildren(el('p','本周期没有请求','muted'));return}
+ if(!rows.length){$(id).replaceChildren(el('p','本周期没有可显示的明细','muted'));return}
  const t=el('table');
  for(const [i,cols] of [head,...rows].entries()){
   const tr=el('tr');for(const v of cols)tr.append(el(i?'td':'th',v));t.append(tr);
@@ -137,7 +145,7 @@ function render(){
    d.source==='direct'?'本机目录 · 全部账户':'桌面账本 · 全部账户';
  $('meta').textContent=(d.restricted?'受限模式 · ':'')+(empty?'等待数据':origin+' · 最近请求 '+date(d.last)+' · 读取 '+date(d.at).slice(-5));
  const message=d.loading?'正在读取本机计量…':d.error||(!d.available?(d.restricted?'未找到 Windows 桌面账本。':'未找到桌面账本。点击“数据来源”选择本机 Codex 数据目录。'):
- [d.warning,d.storageFailed?'本地历史保存失败，本次仍可查看。':'',d.gaps?'有 '+d.gaps+' 项历史缺失、压缩或无法解析，统计可能偏低。':'',
+ [d.warning,d.storageFailed?'本地历史保存失败，本次仍可查看。':'',d.gaps?'有 '+d.gaps+' 项历史缺失或无法解析，统计可能偏低。':'',
   ide && !api && !d.periods[range].count?(d.workspace?'此工作区暂无匹配请求，可切换到全部工作区查看。':'本周期暂无可核实的 VS Code 请求。跨端续聊需要本地扩展记录对应轮次，可能延迟显示。'):''].filter(Boolean).join(' '));
  $('message').textContent=message;
  $('message').className=message?'warn':'';
@@ -152,29 +160,43 @@ function render(){
     new Date(r.day*86400000).toISOString().slice(0,10),num(r.tokens),r.priced+' / '+r.count,usd(r.usd)]));
  const v=d.periods[range];
  tabs.forEach((t,i)=>t.setAttribute('aria-pressed',String(i===range)));
- const details='明细已计价 '+v.priced+'/'+v.count+' 次'+(v.priced?'，合计 '+usd(v.usd):'');
+ const hist=v.history;
+ const weekCost=(ide?d.apiPeriods?.[1]?.usd:null)??d.periods[1].usd;
+ const cost=api?api.usd:v.usd;
+ const same=range===2 && cost!=null && weekCost!=null && usd(cost)===usd(weekCost);
+ $('rangeNote').hidden=!same;
+ $('rangeNote').textContent=same?(Math.abs(cost-weekCost)<1e-10?
+   '与近 7 天金额相同。较早 23 天没有可额外计入的费用。'+(d.workspace?'当前仅统计所选工作区。':''):
+   '与近 7 天的金额差异小于当前显示精度。'):'';
+ const details=(hist?'明细及日账本已计价 ':'明细已计价 ')+v.priced+'/'+v.count+' 次'+(v.priced?'，合计 '+usd(v.usd):'');
  const carried=api?.carried?'历史汇总 '+num(api.carried)+' 次 · '+usd(api.carriedUsd):'';
  $('apiNote').hidden=!api;
  $('apiNote').textContent=api?(details+'。'+(carried?carried+'，仅计全部工作区内完整落入本期的已核对时段。':'')+
    (api.cached?'使用上次记录，':'')+'最近核对 '+date(api.at)+'。缺价或无法核实的部分未计入。Token、请求数、模型、明细与每日账本保持原归属。'):'';
- const cards=[['Token 总量',compact(v.tokens),num(v.tokens)+' Token'],[api?['今日','近 7 天','近 30 天'][range]+' API 估值':'API 估值',usd(api?api.usd:v.usd),
+ $('ledgerNote').hidden=!hist;
+ $('ledgerNote').textContent=hist?'原始明细缺失，已按本账户日账本补入 '+hist.days+' 天，共 '+num(hist.count)+' 次请求、'+num(hist.tokens)+' Token，'+
+   (hist.priced?'其中 '+num(hist.priced)+' 次已计价，合计 '+usd(hist.usd):'无已计价请求')+'。图中已标注。输入、输出、缓存、模型和最近请求仅含可读明细。':'';
+ const cards=[['Token 总量',compact(v.tokens),num(v.tokens)+' Token'],[names[range]+' API 估值',usd(cost),
    api?.inferred?'含续聊推断 '+num(api.inferred)+' 次 · '+usd(api.inferredUsd):carried?'含已核对的历史汇总':'已计价 '+v.priced+'/'+v.count+' 次'],
- ['请求次数',num(v.count),'输出 '+compact(v.output)],['缓存读取占比',v.input?(v.cached/v.input*100).toFixed(1)+'%':'—','输入 '+compact(v.input)]];
+ ['请求次数',num(v.count),(hist?'明细输出 ':'输出 ')+compact(v.output)],[hist?'明细缓存读取占比':'缓存读取占比',v.input?(v.cached/v.input*100).toFixed(1)+'%':'—',(hist?'明细输入 ':'输入 ')+compact(v.input)]];
  $('summary').replaceChildren(...cards.map(([label,n,sub])=>{
   const card=el('div');card.append(el('span',label,'muted'),el('div',n,'big'),el('small',sub));return card;
  }));
  $('limits').replaceChildren(...d.windows.map(quota));
  if(!d.windows.length)$('limits').append(el('p',d.account?'暂无额度记录，请点击刷新查询。':d.source==='direct'?'暂无额度事件，等待 Codex 返回 5h 或周用量。':'暂无额度快照，请在桌面版刷新额度。','muted'));
- const max=Math.max(1,...d.days.map(a=>a.tokens));
- $('total').textContent='合计 '+num(d.days.reduce((sum,x)=>sum+x.tokens,0));
- $('bars').replaceChildren(...d.days.map(a=>{
-  const bar=el('div');bar.title=a.day+' · '+num(a.tokens)+' Token';
+ const days=d.days.slice(-ranges[range]);
+ const max=Math.max(1,...days.map(a=>a.tokens));
+ $('chartTitle').textContent=names[range]+' Token · '+days[0].day+(range?' 至 '+days[days.length-1].day:'');
+ $('total').textContent='合计 '+num(days.reduce((sum,x)=>sum+x.tokens,0));
+ $('bars').className=['single','','month'][range];
+ $('bars').replaceChildren(...days.map(a=>{
+  const bar=el('div',null,a.fromLedger?'archived':'');bar.title=a.day+' · '+num(a.tokens)+' Token'+(a.fromLedger?' · 日账本':'');
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
   svg.setAttribute('viewBox','0 0 100 64');svg.setAttribute('preserveAspectRatio','none');
   const rect=document.createElementNS(svg.namespaceURI,'rect');
   const h=a.tokens?Math.max(2,a.tokens/max*64):0;
   for(const [k,val] of Object.entries({x:12,y:64-h,width:76,height:h,rx:3}))rect.setAttribute(k,val);
-  svg.append(rect);bar.append(el('span',compact(a.tokens)),svg,el('span',a.day,'muted'));return bar;
+  svg.append(rect);bar.append(el('span',compact(a.tokens)),svg,el('span',a.day+(a.fromLedger?' *':''),'muted'));return bar;
  }));
  table('models',['模型','请求','Token','API 估值'],v.models.map(m=>[m.name,m.count,num(m.tokens),usd(m.usd)]));
  table('calls',['时间','模型','状态','Token','费用','均速 tok/s','首字'],v.calls.map(c=>[date(c.at),c.model,c.status,num(c.tokens),usd(c.usd),c.speed==null?'—':c.speed.toFixed(1),c.first==null?'—':'≈'+Math.round(c.first)+' ms']));

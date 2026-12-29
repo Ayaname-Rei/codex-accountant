@@ -1,6 +1,7 @@
 """Read Codex usage in the current WSL distribution. Only summaries go to VS Code."""
 import base64
 import hashlib
+import io
 import json
 import os
 import signal
@@ -9,6 +10,11 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    from compression import zstd
+except ImportError:
+    zstd = None
 
 DAY = 86400000
 ZONE = 8 * 3600000
@@ -73,6 +79,25 @@ def usage_row(usage, at, cwd, model, tier, prices):
     return dict(at=at, cwd=cwd, model=model, tokens=count, input=inp, cached=cached, output=out, usd=usd)
 
 
+def session_stream(path):
+    if path.suffix != '.zst':
+        return path.open('rb')
+    if not zstd:
+        raise OSError('no native archive reader')
+    with path.open('rb') as source:
+        raw = source.read(32 * 1024**2 + 1)
+    if len(raw) > 32 * 1024**2:
+        raise OSError('large archive')
+    try:
+        decoder = zstd.ZstdDecompressor(options={zstd.DecompressionParameter.window_log_max: 27})
+        data = decoder.decompress(raw, max_length=128 * 1024**2 + 1)
+    except zstd.ZstdError as exc:
+        raise OSError('invalid archive') from exc
+    if not decoder.eof or decoder.unused_data or len(data) > 128 * 1024**2 or not data.endswith(b'\n'):
+        raise OSError('incomplete archive')
+    return io.BytesIO(data)
+
+
 def parse_session(path, owner, prices):
     calls, exact, limits = [], [], {}
     thread = session = None
@@ -81,7 +106,7 @@ def parse_session(path, owner, prices):
     model, tier, cwd, previous = '未知', None, None, None
     gaps = 0
     start_ordinal = 0
-    with path.open('rb') as stream:
+    with session_stream(path) as stream:
         for ordinal, raw in enumerate(stream):
             # Subagent files may begin with a copy of their parent's token counters.
             if ordinal < start_ordinal:
@@ -187,7 +212,10 @@ def records(home, owner, prices, start):
                 stat = path.stat()
                 if stat.st_mtime * 1000 < start or path.is_symlink():
                     continue
-                if path.suffix != '.jsonl':
+                if path.name.endswith('.jsonl.zst'):
+                    if path.with_suffix('').exists():
+                        continue
+                elif path.suffix != '.jsonl':
                     gaps += 1
                     continue
                 live.add(path)
@@ -360,7 +388,7 @@ def report(home, prices, folders, now, live=None, expected=None):
         calls = [c for c in calls if c['cwd'] in roots]
     periods = [period([c for c in calls if c['at'] >= today - (n-1) * DAY]) for n in (1, 7, 30)]
     days = []
-    for n in range(6, -1, -1):
+    for n in range(29, -1, -1):
         start = today - n * DAY
         day = datetime.fromtimestamp((start + ZONE)/1000, timezone.utc).strftime('%m-%d')
         days.append(dict(day=day, tokens=sum(c['tokens'] for c in calls if start <= c['at'] < start + DAY)))
