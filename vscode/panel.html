@@ -170,9 +170,10 @@ function render(){
    '与近 7 天的金额差异小于当前显示精度。'):'';
  const details=(hist?'明细及日账本已计价 ':'明细已计价 ')+v.priced+'/'+v.count+' 次'+(v.priced?'，合计 '+usd(v.usd):'');
  const carried=api?.carried?'历史汇总 '+num(api.carried)+' 次 · '+usd(api.carriedUsd):'';
- $('apiNote').hidden=!api;
- $('apiNote').textContent=api?(details+'。'+(carried?carried+'，仅计全部工作区内完整落入本期的已核对时段。':'')+
-   (api.cached?'使用上次记录，':'')+'最近核对 '+date(api.at)+'。缺价或无法核实的部分未计入。Token、请求数、模型、明细与每日账本保持原归属。'):'';
+ const reviews=ide && v.reviews?('明细中有 '+num(v.reviews)+' 次自动审核缺少内置单价，已计入请求数和 Token，未计入金额。'):'';
+ $('apiNote').hidden=!api && !reviews;
+ $('apiNote').textContent=(api?(details+'。'+(carried?carried+'，仅计全部工作区内完整落入本期的已核对时段。':'')+
+   (api.cached?'使用上次记录，':'')+'最近核对 '+date(api.at)+'。缺价或无法核实的部分未计入。Token、请求数、模型、明细与每日账本保持原归属。'):'')+reviews;
  $('ledgerNote').hidden=!hist;
  $('ledgerNote').textContent=hist?'原始明细缺失，已按本账户日账本补入 '+hist.days+' 天，共 '+num(hist.count)+' 次请求、'+num(hist.tokens)+' Token，'+
    (hist.priced?'其中 '+num(hist.priced)+' 次已计价，合计 '+usd(hist.usd):'无已计价请求')+'。图中已标注。输入、输出、缓存、模型和最近请求仅含可读明细。':'';

@@ -12,7 +12,9 @@ A Windows companion for Codex Desktop. Switch chats to see token counts, request
 
 [Download the VS Code extension](https://github.com/Ayaname-Rei/codex-accountant/releases?q=vscode-v) or build the [Windows x64 extension](vscode/README.md) from source with PowerShell 7, Node.js 20+ and Python 3.9+ using `./vscode/Package.ps1`. Reload VS Code after upgrading.
 
-[Version 0.4.10](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.4.10) fixes missing usage after older sessions are compressed. The extension reads archived records when the runtime supports Zstandard. Across all workspaces, the 7-day and 30-day summaries can recover a missing day's usage from the current account's daily ledger. The panel labels recovered totals and adjusts the token chart to the selected date range. The 5-hour and weekly quota cards continue to show the current account windows.
+[Version 0.4.11](https://github.com/Ayaname-Rei/codex-accountant/releases/tag/vscode-v0.4.11) fixes an undercount in 7-day and 30-day API estimates. Response IDs distinguish independent requests in the same time window so they can be counted alongside verified historical subtotals. The Windows account view also shows how many automatic reviews lack a built-in price.
+
+The extension reads archived records when the runtime supports Zstandard. Across all workspaces, the 7-day and 30-day summaries can recover a missing day's usage from the current account's daily ledger. The panel labels recovered totals and adjusts the token chart to the selected date range. The 5-hour and weekly quota cards continue to show the current account windows.
 
 Windows uses the official Codex extension's login and checks both account and user. Remote - WSL windows use Python 3 to meter the current account separately inside the distribution. Both account modes pause in restricted windows. Set `codexAccountant.quotaRefreshSeconds` to `0` to switch from two-minute quota checks to manual checks.
 

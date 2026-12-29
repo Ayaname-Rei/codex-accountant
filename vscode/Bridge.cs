@@ -406,7 +406,12 @@ namespace CodexUsageMonitor
                         NumberStyles.Float,CultureInfo.InvariantCulture,out usd) || usd<=0 ||
                     blocks.Any(b=>b.Start<end && b.End>start))continue;
                 Func<UsageAttempt,bool> within=r=>r.Time.ToUnixTimeMilliseconds()>=start && r.Time.ToUnixTimeMilliseconds()<end;
-                if(accounted.Any(r=>r.Price.HasValue && within(r)) ||
+                // The subtotal contains inferred responses only. An unrelated
+                // identified direct response may occur in the very same second.
+                // Reject ambiguous snapshots and any candidate already counted
+                // anywhere, including in a different local client or segment.
+                if(accounted.Any(r=>r.Price.HasValue && within(r) && (Ledger.Number(r.Post,"snapshot")!=0 ||
+                    string.IsNullOrEmpty(r.Response) || !counted.Contains(r.Response))) ||
                     candidates.Any(r=>within(r) && counted.Contains(r.Response)))continue;
                 var ids=new HashSet<string>();
                 decimal total=0;
@@ -574,6 +579,7 @@ namespace CodexUsageMonitor
             var cached=rows.Sum(r=>r.Cached??0);
             return new {
                 count=rows.Count,recovered=rows.Count(recovered.Contains),priced=priced.Count,tokens=rows.Sum(r=>r.Total??0),input,cached,
+                reviews=rows.Count(r=>!r.Price.HasValue && r.Model=="codex-auto-review"),
                 output=rows.Sum(r=>r.Output??0),usd=priced.Count==0?(decimal?)null:priced.Sum(r=>r.Price),
                 models=rows.GroupBy(r=>r.Model).OrderByDescending(g=>g.Sum(r=>r.Total??0)).Take(6)
                     .Select(g=>new {name=g.Key,count=g.Count(),tokens=g.Sum(r=>r.Total??0),

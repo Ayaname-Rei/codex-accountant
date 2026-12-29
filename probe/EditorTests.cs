@@ -65,7 +65,8 @@ namespace CodexUsageMonitor
             var review=exact.Replace("\"usage\"","\"root_turn_id\":\""+turn+"\",\"usage\"").Replace("gpt-6.3-astra","codex-auto-review");
             File.WriteAllLines(file,new[]{child,review,review,exact.Replace("resp-id","unrelated")});
             var childRows=Part(read(new EditorBridge(null,root,owner,user),new[]{other}),"periods",2);
-            Assert((int)childRows["count"]==1 && (int)childRows["priced"]==0 && childRows["usd"]==null,"matched child, no invented charge");
+            Assert((int)childRows["count"]==1 && (int)childRows["priced"]==0 && childRows["usd"]==null &&
+                (int)childRows["reviews"]==1,"matched child, disclose unpriced review without inventing a charge");
             Console.WriteLine("PASS verified cross-client turns, replay, sessions, users, quota windows and child reviews");
             QuotaAttribution(root,file,foreign,exact,proof,other,now);
         }
@@ -395,6 +396,27 @@ namespace CodexUsageMonitor
                 Assert((int)api["carried"]==1 && (int)api["inferred"]==0 && Convert.ToDecimal(api["usd"])==.4112m &&
                     Convert.ToDecimal(api["carriedUsd"])==.20m,"bounded whole segment, deduplicated, independent of direct charges");
             }
+            var directFile=Path.Combine(Path.GetDirectoryName(file),"rollout-2026-12-15T00-00-02-"+native+".jsonl");
+            var original=File.ReadAllLines(directFile);
+            Func<string,decimal> readWithDirect=id=>{
+                var direct=id==null?usage(before,finish,finish+86400):
+                    call(before,id).Replace("11111111-1111-4111-8111-111111111111",native);
+                File.WriteAllLines(directFile,new[]{header,direct});
+                var fresh=new EditorBridge(null,root,"PRIVATE-account","PRIVATE-user","plus");
+                var result=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(fresh.Read(all,now,stored,new[]{proof})));
+                Assert((int)Part(result,"periods",1)["priced"]==1,"direct usage must remain separately priced");
+                var api=Part(result,"apiPeriods",1);
+                if(api==null)return 0m;
+                Assert(Convert.ToDecimal(api["usd"])==.4112m && (int)api["carried"]==1 &&
+                    Convert.ToDecimal(Part(result,"apiPeriods",2)["usd"])==.4112m,"independent costs added once in both ranges");
+                return Convert.ToDecimal(api["carriedUsd"]);
+            };
+            Assert(readWithDirect("independent1")==.20m,"distinct direct response at the same time");
+            Assert(readWithDirect("independent2")==.20m,"different direct response with identical token counts");
+            Assert(readWithDirect("carry")==0m,"direct and historical response ID overlap");
+            Assert(readWithDirect(null)==0m,"unidentified snapshot prevents recovery");
+            File.WriteAllLines(directFile,original);
+            Console.WriteLine("PASS historical API segment and concurrent direct responses: unique IDs, duplicate and uncertain snapshot");
             block["inferred"]=2;
             Assert(Part(read(stored,all),"apiPeriods",2)==null,"duplicate cannot cover missing count");
             block["inferred"]=1;block["inferredUsd"]=.22m;

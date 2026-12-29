@@ -154,6 +154,16 @@ assert.equal(amount(),'$0.0300');
 console.log('PASS API panel: three calendar ranges, separate historical subtotal, zero vs missing, refresh and source isolation');
 assert.ok(controls.meta.textContent.includes('VS Code · te***@example.org'));
 assert.ok(controls.range.textContent.includes('VS Code'));
+const withReviews={...editor,periods:[today,{...today,reviews:1},today]};
+for(const data of [withReviews,{...withReviews,apiPeriods}]){
+    listener({data});
+    assert.ok(!controls.apiNote.hidden);
+    assert.match(controls.apiNote.textContent,/1 次自动审核缺少内置单价/);
+    assert.equal(amount(),data.apiPeriods?'$4.28':'$0.0300');
+    tabs[2].onclick();
+    assert.ok(!controls.apiNote.textContent.includes('自动审核'));
+    tabs[1].onclick();
+}
 listener({data:{...editor,windows:[{...editor.windows[0],inferred:2,inferredUsd:1.25}]}});
 assert.ok(JSON.stringify(controls.limits).includes('2 次续聊推断，约 $1.25'));
 assert.ok(controls.notes.textContent.includes('两个在线重置时间'));
