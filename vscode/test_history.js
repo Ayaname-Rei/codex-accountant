@@ -1,6 +1,6 @@
 'use strict';
 const assert=require('node:assert/strict');
-const {calculate,keyFor,enrich,turnsFor,windowsQuota}=require('./history');
+const {calculate,keyFor,usageKey,enrich,turnsFor,windowsQuota,wslPairs}=require('./history');
 const now=1797300000000, hour=3600000, day=hour*24;
 const owner={accountId:'secret-account',userId:'secret-user',plan:'plus',bin:'secret-program',index:'secret-dir'};
 const key=keyFor(owner);
@@ -14,6 +14,17 @@ assert.notEqual(keyFor(null,'Demo',scope),keyFor(null,'Demo','b'.repeat(64)));
 assert.equal(keyFor(null,'Demo',null),null);
 
 const row={minutes:300,at:now,reset:now+3*hour,remaining:75,priced:0,spent:null,missing:0,fresh:true};
+for(const source of ['wsl','vscode']){
+    const win={...row,minutes:10080,weeklyOnly:true,online:true,paired:false,spent:7,priced:8,inferred:7,inferredUsd:6};
+    const first=calculate({source,windows:[win]}, {},now);
+    const next=calculate({source,windows:[{...win,at:now+1000,spent:8}]},first.book,now+1000);
+    assert.equal(next.windows.length,1);
+    assert.ok(next.windows[0].weeklyOnly && !next.windows[0].incomplete);
+    assert.equal(next.windows[0].confidence,'低');
+    assert.equal(next.windows[0].capacity,32);
+    const partial=calculate({source,windows:[{...win,at:now+2000,weeklyOnly:false}]},next.book,now+2000);
+    assert.ok(partial.windows[0].incomplete && partial.windows[0].capacity==null);
+}
 // Account totals and the visible project can differ. Refresh replaces the sample.
 for(const minutes of [300,10080]){
     const win={...row,minutes,reset:now+hour,spent:12,priced:8,missing:1};
@@ -153,6 +164,80 @@ const realNow=Date.now();
 Date.now=()=>now;
 try{
     testLedgerDays();
+    {
+        const records=new Map();
+        const storage={get:k=>records.get(k),async update(k,v){records.set(k,structuredClone(v));}};
+        const a={...owner,index:'D:\\Mock'}, b={...a,accountId:'other',userId:'second',plan:'pro',bin:'new'};
+        const ref='d'.repeat(128);
+        const day=daily[0].day, oldDay={day:day-1,count:2,priced:2,usd:12,tokens:300};
+        const original=[{...oldDay,usd:500}];
+        const windows=[{...row,spent:12,priced:10}];
+        records.set(keyFor(a),{days:original,turns:[{ref,at:now}]});
+        const run=(user,distro,changes={})=>{
+            const data={aggregate:true,source:distro?'wsl':'vscode',usageScope:scope,historyScope:user?.plan?'b'.repeat(64):null,
+                at:now,windows:[],daily:[],periods:[1,7,30].map(()=>({count:0,priced:0,tokens:0,usd:null})),
+                apiPeriods:[{usd:999}],...changes};
+            enrich(data,storage,user,distro);
+            assert.ok(!('usageScope' in data || 'historyScope' in data || 'apiPeriods' in data));
+            return data;
+        };
+        assert.deepEqual(turnsFor(storage,a,[],true),[ref]);
+        assert.equal(run(a).periods[2].usd,null);
+        run(a,null,{daily:[oldDay],windows,matchedTurns:[{ref,at:now}]});
+        assert.equal(usageKey(a),usageKey({...b,index:'d:\\mock\\'}));
+        assert.deepEqual(records.get(keyFor(a)).days,original);
+        assert.deepEqual(records.get(usageKey(a)),{days:[oldDay],turns:[{ref,at:now}]});
+        assert.deepEqual(turnsFor(storage,b,[],true),[ref]);
+        for(const who of [b,{index:a.index},a,b]){
+            const result=run(who);
+            assert.deepEqual(result.periods.map(p=>p.usd),[null,12,12]);
+            assert.equal(result.windows.length,who===a?1:0);
+        }
+        assert.equal(run({...b,index:'D:\\other'}).periods[2].usd,null);
+        assert.equal(run(a,null,{workspace:true}).periods[2].usd,null);
+        assert.equal(run(null,'Ubuntu').periods[2].usd,null);
+        run(a,'Ubuntu',{daily:[oldDay],windows});
+        const linux=run(null,'ubuntu',{historyScope:'e'.repeat(64)});
+        assert.equal(linux.windows.length,0);
+        assert.equal(linux.periods[1].usd,12);
+        assert.equal(run(null,'Ubuntu',{usageScope:'f'.repeat(64)}).periods[2].usd,null);
+        assert.equal(run(null,'Debian').periods[1].usd,null);
+        assert.equal(run(null,'Ubuntu',{daily:[oldDay],periods:[0,1,2].map(()=>({...oldDay}))}).periods[2].usd,12);
+        assert.ok(!JSON.stringify([...records]).includes('secret'));
+        console.log('PASS shared source ledger, persisted turn proofs, old book preservation, login, plan, directory, distro and quota isolation');
+    }
+    {
+        const records=new Map();
+        const storage={get:k=>records.get(k),async update(k,v){records.set(k,structuredClone(v));}};
+        const slot={...row,online:true,paired:true,spent:12,priced:100,missing:36,reviews:36,
+            inferred:100,inferredUsd:12};
+        const weekly={...slot,minutes:10080,remaining:92,reset:now+4*day};
+        const run=(windows,distro='Demo',login=scope)=>{
+            const data={source:'wsl',aggregate:true,historyScope:login,usageScope:'f'.repeat(64),
+                at:now,windows,daily:[],periods:[{usd:350},{usd:700},{usd:1100}]};
+            enrich(data,storage,null,distro);
+            assert.deepEqual(data.periods.map(r=>r.usd),[350,700,1100]);
+            return data.windows;
+        };
+        const cards=run([slot,weekly]);
+        assert.deepEqual(cards.map(r=>[r.capacity,r.left,r.confidence]),[[48,36,'低'],[150,138,'低']]);
+        const expected=[{short:slot.reset/1000,week:weekly.reset/1000}];
+        assert.deepEqual(wslPairs(storage,'Demo',scope),expected);
+        assert.deepEqual(wslPairs(storage,'Other',scope),[]);
+        assert.deepEqual(wslPairs(storage,'Demo','b'.repeat(64)),[]);
+        const near=run([{...slot,online:false,paired:false,spent:1,at:now}]);
+        assert.ok(near.every(w=>w.fromCache && w.spent===12));
+        assert.ok(run([], 'Other').length===0);
+        assert.ok(run([], 'Demo', 'b'.repeat(64)).length===0);
+        const partial=run([{...slot,paired:false,reset:slot.reset+1000,remaining:74,spent:1,inferred:0}]);
+        assert.ok(partial[0].incomplete && partial[0].capacity==null);
+        assert.deepEqual(wslPairs(storage,'Demo',scope),expected);
+        assert.deepEqual(run([slot,weekly]).map(w=>w.capacity),[48,150]);
+        Date.now=()=>now+4*day;
+        assert.deepEqual(wslPairs(storage,'Demo',scope),[]);
+        Date.now=()=>now;
+        console.log('PASS WSL quota pair persistence, result isolation, stale protection, incomplete and expired windows');
+    }
     const input=structuredClone(source);
     const ref='a'.repeat(128);
     input.matchedTurns=[{ref,at:now,content:'secret'},{ref:'b'.repeat(128),at:now-31*day},{ref:'secret',at:now}];

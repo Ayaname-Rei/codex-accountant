@@ -40,6 +40,8 @@ async function main(){
     assert.ok(!clean.includes('SECRET') && clean.includes('task_complete') && clean.includes('compacted'));
     const foreign=await archive.readArchive(root,file+'.zst',{accountId:'different',userId:'user',plan:'plus',threads:new Set()});
     assert.ok(!foreign.includes('token_usage_record') && foreign.includes('session_meta'));
+    const shared=await archive.readArchive(root,file+'.zst',{aggregate:true,accountId:'other'});
+    assert.ok(shared.includes('token_usage_record') && !shared.includes('SECRET'));
     await assert.rejects(archive.readArchive(folder,file+'.zst'));
     await assert.rejects(archive.readArchive(path.dirname(root),file+'.zst'));
     const meter=spawn(path.resolve(process.argv[2]),[],{windowsHide:true,stdio:['pipe','pipe','ignore']});
@@ -71,6 +73,12 @@ async function main(){
         assert.equal((await read({folders:['D:\\other']})).periods[2].count,0);
         assert.equal(decoded,1);
         assert.equal((await read({userId:'other'})).periods[2].count,0);
+        for(const login of [{userId:'other'},{accountId:undefined,userId:undefined,plan:undefined},{}]){
+            const report=await read({aggregate:true,...login});
+            assert.ok(report.aggregate && report.source==='vscode' && !report.apiPeriods);
+            assert.deepEqual(report.periods,first.periods);
+            assert.deepEqual(report.daily,first.daily);
+        }
         assert.equal((await read({archives:false})).gaps,1);
         for(const broken of [compressed.subarray(0,-1),Buffer.concat([compressed,compressed]),pack(raw.slice(0,-1))]){
             fs.writeFileSync(file+'.zst',broken);

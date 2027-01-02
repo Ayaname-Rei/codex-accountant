@@ -91,6 +91,17 @@ namespace CodexUsageMonitor
             Assert(Part(read(reader,proof),"windows")["spent"]==null,"no inference without usage");
             File.AppendAllLines(file,new[]{paired,exact,paired});
             var report=read(reader,proof);
+            var shared=new EditorBridge(null,root,owner,user,"plus",true);
+            var combined=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(
+                shared.Read(new string[0],now,online,new[]{proof})));
+            Assert((int)Part(combined,"periods",2)["count"]==1 && (int)Part(combined,"periods",2)["recovered"]==1 &&
+                Convert.ToDecimal(Part(combined,"periods",2)["usd"])==.2112m && combined["apiPeriods"]==null &&
+                (int)Part(combined,"windows")["inferred"]==1 && (int)Part(combined,"windows",1)["priced"]==1,
+                "aggregate resumed response counted once even when both quota windows infer it");
+            var disconnected=(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(
+                new EditorBridge(null,root,aggregate:true).Read(new string[0],now,null,new[]{proof})));
+            Assert((int)Part(disconnected,"periods",2)["count"]==1 && ((object[])disconnected["windows"]).Length==0,
+                "resumed editor usage without login or online quota");
             Assert((int)Part(report,"periods",2)["count"]==0 && ((object[])report["daily"]).Length==0 &&
                 ((object[])report["prior"]).Length==0 && ((object[])report["matchedTurns"]).Length==1,"no inferred ledger rows");
             Assert(!Ledger.Json.Serialize(report).Contains("PRIVATE") && !Ledger.Json.Serialize(report).Contains("resp-id"),"private quota evidence");
@@ -137,6 +148,37 @@ namespace CodexUsageMonitor
             var right=exact.Replace("resp-id","right").Replace(now.AddSeconds(-5).ToString("o"),now.AddSeconds(-1).ToString("o"));
             Func<string,int,string> at=(line,seconds)=>line.Replace(now.AddSeconds(-1).ToString("o"),now.AddSeconds(seconds).ToString("o"));
             var before=at(paired,-4);
+            var weekly=Ledger.Json.Serialize(new {timestamp=now.AddSeconds(-1).ToString("o"),type="event_msg",payload=new {
+                type="token_count",info=new {last_token_usage=usage},rate_limits=new {limit_id="codex",plan_type="plus",
+                primary=new {used_percent=3,window_minutes=10080,resets_at=weekReset}}}});
+            var single=new Record{{"at",now.ToUnixTimeMilliseconds()},{"primary",online["secondary"]}};
+            Func<Record,string,Record> weeklyRead=(sample,key)=>(Record)Ledger.Json.DeserializeObject(Ledger.Json.Serialize(
+                new EditorBridge(null,root,owner,user,"plus",true).Read(new string[0],now,sample,new[]{key})));
+            var offset=weekly.Replace(weekReset.ToString(),(weekReset+1).ToString());
+            File.WriteAllLines(file,new[]{changed,exact,at(weekly,-4),middle,at(offset,-2),right,weekly,right,weekly});
+            var singleReport=weeklyRead(single,proof);
+            var card=Part(singleReport,"windows");
+            Assert(((object[])singleReport["windows"]).Length==1 && (bool)card["weeklyOnly"] && !(bool)card["paired"] &&
+                (int)card["priced"]==3 && (int)card["inferred"]==3 && (int)card["drift"]==1 &&
+                Convert.ToDecimal(card["spent"])==.6336m && (int)Part(singleReport,"periods",2)["count"]==3,
+                "weekly-only exact, adjacent drift, response dedup and aggregate isolation");
+            Assert((int)Part(weeklyRead(online,proof),"windows",1)["priced"]==0 &&
+                (int)Part(weeklyRead(single,wrong),"windows")["priced"]==0,"weekly-only requires matching shape and editor proof");
+            single["secondary"]=new Record{{"windowDurationMins",300},{"usedPercent",123}};
+            Assert((int)Part(weeklyRead(single,proof),"windows")["priced"]==0,"invalid second slot is not weekly-only");
+            single.Remove("secondary");
+            single["at"]=now.AddMinutes(-6).ToUnixTimeMilliseconds();
+            Assert((int)Part(weeklyRead(single,proof),"windows")["priced"]==0,"weekly-only rejects stale samples");
+            single["at"]=now.ToUnixTimeMilliseconds();
+            foreach(var bad in new[]{paired,offset,weekly.Replace("plus","other"),weekly.Replace("12000","12001"),
+                weekly.Replace("\"used_percent\":3","\"used_percent\":5"),weekly.Replace("\"used_percent\":3","\"used_percent\":0"),
+                weekly.Replace("\"primary\"","\"secondary\":{},\"primary\""),
+                weekly.Replace("\"info\"","\"account_id\":\"wrong\",\"info\"")})
+            {
+                File.WriteAllLines(file,new[]{changed,exact,bad});
+                Assert((int)Part(weeklyRead(single,proof),"windows")["priced"]==0,"weekly-only rejects incomplete or conflicting evidence");
+            }
+            Console.WriteLine("PASS Windows weekly-only: shape, verified editor turns, drift, duplicate, owner, stale and conflict rejection");
             var drift=at(adjacent.Replace(weekReset.ToString(),(weekReset+1).ToString()),-2);
             var after=at(paired,0);
             File.WriteAllLines(file,new[]{changed,exact,before,middle,after});
@@ -554,6 +596,46 @@ namespace CodexUsageMonitor
             Console.WriteLine("PASS priority pricing, snapshot dedup, legacy snapshot and settings tier");
             Resumed(root,file,id,meta,limits,now);
         }
+        static void Aggregate(string root,DateTimeOffset now,string limits)
+        {
+            var dir=Path.Combine(root,"sessions");
+            Directory.CreateDirectory(dir);
+            var ids=Enumerable.Range(0,5).Select(i=>Guid.NewGuid().ToString()).ToList();
+            var origins=new[]{"VS Code","codex_vscode","codex_vscode_copilot","Codex Desktop","codex_cli_rs"};
+            Func<int,string> file=i=>Path.Combine(dir,"rollout-2026-12-15T00-00-01-"+ids[i]+".jsonl");
+            Func<int,string,string> response=(i,name)=>Ledger.Json.Serialize(new {
+                timestamp=now.AddSeconds(-10).ToString("o"),type="token_usage_record",
+                payload=new {thread_id=ids[i],turn_id="turn",response_id=name,usage=new {
+                    input_tokens=12000,cached_input_tokens=4000,output_tokens=1000}}});
+            using(var db=new Ledger(Path.Combine(root,"state_5.sqlite")))
+            for(int i=0;i<ids.Count;i++)
+            {
+                db.EditorFixture(ids[i],i==0?@"D:\PRIVATE":@"D:\other",now.ToUnixTimeSeconds());
+                var meta=Ledger.Json.Serialize(new {type="session_meta",payload=new {id=ids[i],originator=origins[i],
+                    creator_account_id=i==2?null:"PRIVATE-"+i,creator_user_id=i==2?null:"user"}});
+                File.WriteAllLines(file(i),new[]{meta,response(i,"resp-id-"+i),limits});
+            }
+            File.AppendAllLines(file(2),new[]{response(2,"resp-id-1")});
+            File.AppendAllLines(file(0),new[]{response(0,"mixed").Replace("\"usage\"","\"account_id\":\"other\",\"usage\""),limits});
+            foreach(int login in new[]{0,1,-1,3,0}){
+                var reader=login<0?new EditorBridge(null,root,aggregate:true):
+                    new EditorBridge(null,root,"PRIVATE-"+login,"user","plus",true);
+                var report=Snapshot(reader,now);
+                var totals=Part(report,"periods",2);
+                Assert((bool)report["aggregate"] && (string)report["source"]=="vscode" &&
+                    (int)totals["count"]==4 && (int)totals["tokens"]==52000 && Convert.ToDecimal(totals["usd"])==.1072m &&
+                    (int)Part(report,"daily")["count"]==4 && report["apiPeriods"]==null,
+                    "all editor accounts and mixed login, excluding standalone desktop/CLI and duplicate");
+                if(login==0 || login==1)
+                    Assert(((object[])report["windows"]).Length==2 && (int)Part(report,"windows")["priced"]==1 &&
+                        (int)Part(report,"windows",1)["priced"]==1,"only active owner in both quota windows");
+                else Assert(((object[])report["windows"]).Length==0,"no foreign quotas on logout or other client");
+                var filtered=Snapshot(reader,now,@"D:\PRIVATE");
+                Assert((int)Part(filtered,"periods",2)["count"]==2 && (int)Part(filtered,"daily")["count"]==4,
+                    "project scopes display but never source ledger");
+            }
+            Console.WriteLine("PASS Windows aggregate: switches, logout, editor-only, anonymous, conflict, quota and duplicate IDs");
+        }
         static void Main()
         {
             var tmp=Path.GetFullPath(Path.Combine("qa-vscode","fixtures",Guid.NewGuid().ToString("N")));
@@ -605,6 +687,7 @@ namespace CodexUsageMonitor
             }
             Console.WriteLine("PASS VS Code bridge: incremental, privacy, read-only, workspace, quota, expiration and cache dedup");
             Accounts(root,data,file,id,project,call,limits,now);
+            Aggregate(Path.Combine(tmp,"aggregate"),now,limits);
         }
     }
 }

@@ -107,11 +107,13 @@ function snapshot(reply,owner) {
     const sample={at:Date.now()};
     for(const key of ['primary','secondary']){
         const w=bucket[key];
-        if(!w || ![300,10080].includes(w.windowDurationMins) || !Number.isFinite(w.usedPercent)
-            || w.usedPercent<0 || w.usedPercent>100)continue;
+        if(w==null)continue;
+        // Dropping an invalid short slot would make a partial read look weekly-only.
+        if(![300,10080].includes(w.windowDurationMins) || !Number.isFinite(w.usedPercent)
+            || w.usedPercent<0 || w.usedPercent>100)return null;
         const valid=Number.isSafeInteger(w.resetsAt) && w.resetsAt*1000>sample.at &&
             w.resetsAt*1000<=sample.at+w.windowDurationMins*60000;
-        if(!valid && !(w.usedPercent===0 && (w.resetsAt==null || w.resetsAt===0)))continue;
+        if(!valid && !(w.usedPercent===0 && (w.resetsAt==null || w.resetsAt===0)))return null;
         if(sample.primary?.windowDurationMins===w.windowDurationMins)return null;
         sample[key]={windowDurationMins:w.windowDurationMins,usedPercent:w.usedPercent,resetsAt:w.resetsAt||0};
     }
@@ -157,8 +159,18 @@ async function read(vscode,version,signal,mode,interval,previous,onIdentity,star
         proc.stdin.write('{"method":"initialized","params":{}}\n');
         const index=init.codexHome?.replace(/^\\\\\?\\/,'');
         if(!index || !/^[a-z]:\\/i.test(index))throw new AccountError('无法识别 VS Code 的本地 Codex 数据目录。');
-        const getOwner=async()=>identity(await rpc('account/read',{refreshToken:false}));
+        // Once the local root is known, login only controls subscription cards.
+        // Never reuse the previous account's snapshot if identity becomes unavailable.
+        const getOwner=async()=>{
+            try{return identity(await rpc('account/read',{refreshToken:false}));}
+            catch(e){if(signal.aborted)throw e;return null;}
+        };
+        const localOnly={index,bin,custom,quota:null,failed:false};
         const owner=await getOwner();
+        if(!owner){
+            if(previous?.accountId || previous?.index!==index)onIdentity();
+            return localOnly;
+        }
         const same=other=>other && owner.accountId===other.accountId && owner.userId===other.userId && owner.plan===other.plan;
         const changed=!same(previous) || previous.index!==index || previous.bin!==bin;
         if(changed)onIdentity();
@@ -167,7 +179,7 @@ async function read(vscode,version,signal,mode,interval,previous,onIdentity,star
             let fresh;
             try{fresh=snapshot(await rpc('account/rateLimits/read',{excludeResetCreditDetails:true}),owner);}
             catch{fresh=null;}
-            if(!same(await getOwner()))throw new AccountError('VS Code 账户已切换，请刷新以重新读取。');
+            if(!same(await getOwner())){onIdentity();return localOnly;}
             failed=!fresh;
             if(fresh)quota=fresh;
         }

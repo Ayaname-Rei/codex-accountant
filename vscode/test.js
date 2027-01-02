@@ -167,6 +167,12 @@ for(const data of [withReviews,{...withReviews,apiPeriods}]){
 listener({data:{...editor,windows:[{...editor.windows[0],inferred:2,inferredUsd:1.25}]}});
 assert.ok(JSON.stringify(controls.limits).includes('2 次续聊推断，约 $1.25'));
 assert.ok(controls.notes.textContent.includes('两个在线重置时间'));
+for(const wsl of [true,false]){
+    listener({data:{...editor,wsl,aggregate:true,windows:[{...editor.windows[0],minutes:10080,
+        weeklyOnly:true,inferred:2,inferredUsd:1.25,unverified:2,pending:1}]}});
+    const text=JSON.stringify(controls.limits);
+    assert.ok(text.includes('只返回周额度') && text.includes('1 次响应未通过') && text.includes('1 次用量快照晚于'));
+}
 listener({data:{...editor,windows:[{...editor.windows[0],minutes:10080,inferred:10,inferredUsd:4,drift:2,driftUsd:.75,unverified:4,pending:1},
     {...editor.windows[0],capacity:null,incomplete:true}]}});
 for(const text of ['其中 2 次重置时间偏差 1 秒','约 $0.75','3 次响应未通过','1 次用量快照晚于额度采样','暂停用本期金额推算总额'])
@@ -201,6 +207,20 @@ assert.ok(controls.history.hidden && !JSON.stringify(controls.ledger).includes('
 assert.ok(!controls.notes.textContent?.includes('VS Code'));
 mock.env.remoteName='wsl';
 const linux={...data,source:'wsl',wsl:true,distro:'Demo',account:'test',quotaSeconds:120};
+listener({data:{...linux,aggregate:true,windows:[{...linux.windows[0],inferred:2,inferredUsd:4}]}});
+assert.match(JSON.stringify(controls.limits),/2 次续聊推断.*跨账户累计不会重复加算/);
+for(const sample of [editor,linux]){
+    listener({data:{...sample,aggregate:true,apiPeriods}});
+    assert.equal(amount(),'$0.0300');
+    assert.match(controls.meta.textContent,/全部账户累计/);
+    assert.ok(!controls.meta.textContent.includes(sample.account));
+    assert.ok(controls.quotaTitle.textContent.includes(sample.account));
+    assert.match(controls.range.textContent,/全部账户/);
+    listener({data:{...sample,aggregate:true,account:null,workspace:true,windows:[]}});
+    assert.match(controls.range.textContent,/当前工作区.*全部账户/);
+    assert.match(JSON.stringify(controls.limits),/本地用量仍会累计/);
+    assert.ok(!controls.quotaTitle.textContent.includes(sample.account));
+}
 listener({data:linux});
 assert.ok(controls.poll.textContent.includes('2 分钟'));
 for(const amount of ['$10.00','$4.00','$6.00'])assert.ok(JSON.stringify(controls.limits).includes(amount));
@@ -232,7 +252,9 @@ for(const [trusted,authority,enabled] of [[true,'wsl+Demo',true],[false,'wsl+Dem
         const [code,prices,request]=child.stdin.read().toString().split('\n');
         assert.equal(code,fs.readFileSync(path.join(__dirname,'wsl_meter.py'),'base64'));
         assert.ok(JSON.parse(prices).models);
-        assert.deepEqual(JSON.parse(request),{index:null,folders:[uri.path],quotaSeconds:120,forceQuota:false,scheduled:false});
+        assert.deepEqual(JSON.parse(request),{index:null,folders:[uri.path],history:true,quotaSeconds:120,forceQuota:false,scheduled:false});
+        child.stdout.write(JSON.stringify({quotaScope:'invalid'})+'\n');
+        assert.deepEqual(JSON.parse(child.stdin.read().toString()),[]);
         child.stdout.write(JSON.stringify({...linux,updating:true})+'\n');
         assert.ok(bar.tooltip.includes('正在查询'));
         child.stdout.write(JSON.stringify(linux)+'\n');
@@ -280,7 +302,8 @@ async function todayStatus(){
         for(const [value,api] of [['summary',todayApi],['cost',todayApi],['quota',todayApi],['summary',null]]){
             mode=value;
             await new Promise(resolve=>setImmediate(resolve));
-            assert.ok(JSON.parse(child.stdin.read()).archives);
+            const req=JSON.parse(child.stdin.read());
+            assert.ok(req.archives && req.aggregate && req.index===owner.index);
             for(const archive of ['ok','bad']){
                 child.stdout.write(JSON.stringify({archive})+'\n');
                 await new Promise(resolve=>setImmediate(resolve));

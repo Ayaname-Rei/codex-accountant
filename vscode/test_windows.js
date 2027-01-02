@@ -65,11 +65,17 @@ async function main(){
     assert.ok(first.changed && first.display==='pr***@example.org · 账户尾号 ccount · PLUS');
     assert.equal(first.index,'D:\\Mock');
     assert.equal(first.quota.primary.usedPercent,20);
+    const week={...primary,windowDurationMins:10080};
+    const one=await query([who(owner),limits({...quota,rateLimits:{primary:week,secondary:null}}),who(owner)]);
+    assert.equal(one.quota.primary.windowDurationMins,10080);
+    assert.equal(one.quota.secondary,undefined);
     const cached=await query([who(owner)],first);
     assert.ok(!cached.changed && cached.quota===first.quota);
     for(const bad of [null,{...quota,accountId:'other'},{...quota,userId:'other'},
         {...quota,rateLimits:{limitId:'other',primary}},{...quota,rateLimits:{primary,planType:'pro'}},
         {...quota,rateLimits:{primary,secondary:primary}},
+        {...quota,rateLimits:{primary:week,secondary:{...primary,usedPercent:101}}},
+        {...quota,rateLimits:{primary:{},secondary:week}},
         {...quota,rateLimits:{primary:{...primary,resetsAt:primary.resetsAt+18000}}}]){
         const failed=await query([who(owner),limits(bad),who(owner)],first,'manual',0);
         assert.ok(failed.failed && failed.quota===first.quota);
@@ -77,20 +83,26 @@ async function main(){
     const next={...owner,userId:'another'};
     const manual=await query([who(next)],first,'local',0);
     assert.ok(manual.changed && !manual.quota);
-    await assert.rejects(query([who(owner),limits(quota),who(next)]),/切换/);
+    async function usageOnly(answers,prev=first,custom=false){
+        const local=await query(answers,prev,'manual',0,custom);
+        assert.equal(local.index,first.index);
+        assert.ok(local.changed && !local.accountId && !local.userId && !local.quota && !local.display);
+    }
+    await usageOnly([who(owner),limits(quota),who(next)]);
     const changedPlan={...owner,account:{...owner.account,planType:'pro'}};
     const updated=await query([who(changedPlan)],first,'local',0);
     assert.ok(updated.changed && !updated.quota && updated.plan==='pro');
-    await assert.rejects(query([who(owner),limits(quota),who(changedPlan)]),/切换/);
-    await assert.rejects(query([who({account:null})]),/登录/);
-    await assert.rejects(query([who({account:{type:'apiKey'}})]),/ChatGPT/);
-    await assert.rejects(query([who({...owner,userId:null})]),/核实/);
+    await usageOnly([who(owner),limits(quota),who(changedPlan)]);
+    await usageOnly([who({account:null})]);
+    await usageOnly([who({account:{type:'apiKey'}})]);
+    await usageOnly([who({...owner,userId:null})]);
+    await usageOnly([who(null)]);
     await assert.rejects(read({extensions:{getExtension(){}}}),/安装/);
     const selected=await query([who(owner)],first,'local',0,true);
     assert.ok(selected.custom && selected.changed && !selected.quota);
     const current=await query([who(owner),limits(quota),who(owner)],selected,'manual',0,true);
     assert.ok(!current.changed && current.quota.primary.usedPercent===20);
-    await assert.rejects(query([who(owner),limits(quota),who(next)],current,'manual',0,true),/切换/);
+    await usageOnly([who(owner),limits(quota),who(next)],current,true);
     const attempt=(v,start)=>read(v,'test',new AbortController().signal,'local',0,null,()=>{},start);
     let launches=0;
     const denied=()=>{launches++;throw new Error('unexpected launch');};

@@ -161,6 +161,9 @@ namespace CodexUsageMonitor
         internal bool RequireOwnedResponse {get;set;}
         internal Func<Record,bool> ResponseAllowed {get;set;}
         internal Func<Record,bool> SnapshotAllowed {get;set;}
+        // Editor-wide totals may include usage that cannot enter an account's quota.
+        internal Func<Record,bool> QuotaAllowed {get;set;}
+        private bool quotaBlocked;
         private bool rejectedResponse;
         private long responseSequence;
         internal Action<DateTimeOffset,Record> OnLimits {get;set;}
@@ -200,6 +203,7 @@ namespace CodexUsageMonitor
             {
                 awaitingSnapshot=null;
                 rejectedResponse=false;
+                quotaBlocked=false;
                 Effort=null; Turn=null;
                 var found=new HashSet<string>();
                 foreach(Match pair in Context.Matches(line))
@@ -244,7 +248,10 @@ namespace CodexUsageMonitor
                 if(previous!=null)previous["quotaConflict"]=true;
                 return;
             }
-            if(OnLimits!=null && Ledger.Text(record,"type")=="token_count")
+            if(exact)quotaBlocked=false;
+            if(QuotaAllowed!=null && !QuotaAllowed(record))quotaBlocked=true;
+            if(quotaBlocked && previous!=null)previous["quotaConflict"]=true;
+            if(!quotaBlocked && OnLimits!=null && Ledger.Text(record,"type")=="token_count")
             {
                 if(RequireOwnedResponse && !Explicit)return;
                 var limits=Ledger.Get(record,"rate_limits") as Record;
@@ -260,7 +267,7 @@ namespace CodexUsageMonitor
             if(input==null || output==null || input+output<=0)return;
             if(!exact)
             {
-                if(previous!=null && OnPairedUsage!=null &&
+                if(!quotaBlocked && previous!=null && OnPairedUsage!=null &&
                     Fields.Select((key,i)=>Ledger.Number(usage,key)==Ledger.Number(previous,Keys[i])).All(equal=>equal))
                     OnPairedUsage(previous,when,record);
                 var cumulative=Ledger.Get(info,"total_token_usage") as Record;
@@ -290,6 +297,7 @@ namespace CodexUsageMonitor
                 if(number<0 || number>100000000000L){Invalid=true;return;}
                 if(number.HasValue)row[Keys[i]]=number.Value;
             }
+            if(quotaBlocked)row["quotaConflict"]=true;
             Data.Add(row);
             if(exact && OnPairedUsage!=null)
             {

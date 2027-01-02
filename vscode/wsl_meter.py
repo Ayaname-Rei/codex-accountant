@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import namedtuple
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,20 +20,28 @@ except ImportError:
 DAY = 86400000
 ZONE = 8 * 3600000
 CACHE = {}
+TOKEN_FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens',
+                'output_tokens', 'reasoning_output_tokens', 'total_tokens')
+IDENTIFIERS = (('account_id', 0), ('chatgpt_account_id', 0), ('creator_account_id', 0),
+               ('user_id', 1), ('chatgpt_user_id', 1), ('creator_user_id', 1))
+Evidence = namedtuple('Evidence', 'stamp plan slots claims group')
+Candidate = namedtuple('Candidate', 'order row stamp short week short_used week_used exact')
+
+
+def linux_path(root):
+    parts = root.resolve().parts
+    return root.is_absolute() and not (len(parts) >= 3 and parts[1] == 'mnt'
+                                       and len(parts[2]) == 1 and parts[2].isalpha())
 
 
 def separate_home(home):
     # Workspace paths may be on a Windows drive. Never import a mounted Windows ledger.
-    for root in (home, home / 'sessions', home / 'archived_sessions', home / 'auth.json'):
-        resolved = root.resolve()
-        parts = resolved.parts
-        if not root.is_absolute() or (len(parts) >= 3 and parts[1] == 'mnt'
-                                      and len(parts[2]) == 1 and parts[2].isalpha()):
-            return False
-    return True
+    return all(linux_path(root) for root in (home, home / 'sessions', home / 'archived_sessions'))
 
 
 def identity(home):
+    if not linux_path(home / 'auth.json'):
+        raise ValueError('shared login')
     auth = json.loads((home / 'auth.json').read_bytes())
     tokens = auth.get('tokens') or {}
     payload = tokens['id_token'].split('.')[1]
@@ -98,49 +107,113 @@ def session_stream(path):
     return io.BytesIO(data)
 
 
-def parse_session(path, owner, prices):
+def paired_usage(pending, data, at):
+    """Bind only the next matching snapshot, retaining no event text."""
+    row, response, group = pending
+    info = data.get('info') or {}
+    last, rate = info.get('last_token_usage'), data.get('rate_limits') or {}
+    if (not isinstance(last, dict) or not 0 <= at - row['at'] < 300*60000 or
+            not isinstance(rate, dict) or rate.get('limit_id') != 'codex'):
+        return
+    for key in TOKEN_FIELDS:
+        value = last.get(key)
+        other = response['usage'].get(key)
+        if value != other or (value is not None and (type(value) is not int or type(other) is not int or value < 0)):
+            return
+    claims = []
+    for part in (response, response['usage'], data, info, last, rate):
+        for key in ('thread_id', 'session_id', 'turn_id', 'response_id'):
+            if key in part and part[key] != response.get(key):
+                return
+        claims.extend((i, part[k]) for k, i in IDENTIFIERS if k in part)
+    slots = {}
+    for w in (rate.get('primary'), rate.get('secondary')):
+        if w is None:
+            continue
+        if not isinstance(w, dict):
+            return
+        minutes = w.get('window_minutes') or w.get('window_duration_mins')
+        reset, used = w.get('resets_at'), w.get('used_percent')
+        if (minutes not in (300, 10080) or minutes in slots or type(reset) is not int
+                or type(used) not in (int, float) or not 0 <= used <= 100
+                or not reset*1000 - minutes*60000 <= row['at'] < reset*1000):
+            return
+        slots[minutes] = (reset*1000, used)
+    if 10080 in slots:
+        row['_proof'] = Evidence(at, (rate.get('plan_type') or '').lower(), slots, claims, group)
+
+
+def parse_session(path, prices):
     calls, exact, limits = [], [], {}
-    thread = session = None
+    thread = session = creator = parent = None
     fork = has_explicit = False
     seen = set()
     model, tier, cwd, previous = '未知', None, None, None
     gaps = 0
     start_ordinal = 0
+    pending = None
+    file_group, group = object(), 0
     with session_stream(path) as stream:
         for ordinal, raw in enumerate(stream):
             # Subagent files may begin with a copy of their parent's token counters.
             if ordinal < start_ordinal:
                 continue
             # Skip messages, generated text and tool results.
+            if (b'"compacted"' in raw[:160] or (b'"event_msg"' in raw[:100] and any(
+                    key in raw[:300] for key in (b'"task_started"', b'"task_complete"', b'"turn_aborted"')))):
+                pending = None
+                group += 1
+                continue
             if not any(key in raw[:160] for key in (b'"session_meta"', b'"turn_context"', b'"event_msg"', b'"token_usage_record"')):
                 continue
             if b'"event_msg"' in raw[:100] and not any(
                     key in raw[:300] for key in (b'"token_count"', b'"thread_settings_applied"')):
                 continue
+            before, pending = pending, None
+            if b'"token_usage_record"' not in raw[:160] and b'"token_count"' not in raw[:300]:
+                group += 1
             try:
                 event = json.loads(raw)
                 kind, data = event['type'], event['payload']
                 if cwd is None and (ordinal != 0 or kind != 'session_meta'):
-                    return [], {}, 0, 1
-                if kind != 'session_meta' and any(data.get(k) and data[k] != owner[i] for k, i in (
-                        ('account_id', 0), ('chatgpt_account_id', 0), ('creator_account_id', 0),
-                        ('user_id', 1), ('creator_user_id', 1))):
-                    # The surrounding snapshots do not prove ownership after an identity conflict.
-                    return [], {}, 0, 1
+                    return [], {}, 1, None
                 if kind == 'session_meta':
                     ids = data.get('creator_account_id'), data.get('creator_user_id')
-                    if not all(ids):
-                        return [], {}, 0, 1
-                    if ids != owner[:2]:
-                        return [], {}, 0, 0
                     if cwd is not None:
+                        # A spawned thread may replay its parent's header before
+                        # its first response. Only exempt that declared parent.
+                        if parent and not exact and data.get('id') == parent:
+                            continue
+                        if ids != creator:
+                            creator = None
                         continue
+                    creator = ids if all(ids) else None
                     thread, session = data.get('id'), data.get('session_id')
                     fork = bool(data.get('forked_from_id') or data.get('parent_thread_id'))
+                    source = data.get('source')
+                    sub = source.get('subagent') if isinstance(source, dict) else None
+                    spawn = sub.get('thread_spawn') if isinstance(sub, dict) else None
+                    link = data.get('parent_thread_id')
+                    if (isinstance(link, str) and link and thread and link != thread and session
+                            and isinstance(spawn, dict) and spawn.get('parent_thread_id') == link
+                            and data.get('forked_from_id') in (None, link)):
+                        parent = link
                     start_ordinal = int(data.get('subagent_history_start_ordinal') or 0)
-                    cwd = os.path.normpath(data['cwd'])
+                    cwd = os.path.normpath(data['cwd']) if data.get('cwd') else ''
                     model = data.get('model') or model
-                elif kind == 'event_msg' and data.get('type') == 'thread_settings_applied':
+                    continue
+                if parent and not exact and (kind == 'token_usage_record' and data.get('thread_id') == parent or
+                                             kind == 'event_msg' and data.get('type') == 'token_count'):
+                    continue
+                # A mixed or anonymous file is still local usage. Never use it
+                # to extrapolate a particular subscription's quota.
+                if creator:
+                    info = data.get('info') or {}
+                    for part in (data, data.get('usage'), info, info.get('last_token_usage'), data.get('rate_limits')):
+                        if isinstance(part, dict) and any(part.get(k) and part[k] != creator[i] for k, i in IDENTIFIERS):
+                            creator = None
+                            break
+                if kind == 'event_msg' and data.get('type') == 'thread_settings_applied':
                     settings = data.get('thread_settings') or data.get('settings') or {}
                     tier = data.get('service_tier', settings.get('service_tier', tier))
                     model = settings.get('model') or model
@@ -149,6 +222,7 @@ def parse_session(path, owner, prices):
                     tier = data.get('service_tier') or tier
                 elif kind == 'token_usage_record':
                     has_explicit = True
+                    group += 1
                     if not thread or data.get('thread_id') != thread:
                         continue
                     if session and data.get('session_id') and data['session_id'] != session:
@@ -165,15 +239,21 @@ def parse_session(path, owner, prices):
                     seen.add(response)
                     row['_response'] = response
                     exact.append(row)
-                elif kind == 'event_msg' and data.get('type') == 'token_count' and cwd:
+                    if (session and data.get('session_id') == session and
+                            isinstance(data.get('turn_id'), str) and data['turn_id']):
+                        pending = row, data, (file_group, data['turn_id'], group)
+                        row['_turn'] = (file_group, data['turn_id'])
+                elif kind == 'event_msg' and data.get('type') == 'token_count' and cwd is not None:
                     # A fork may replay thousands of parent snapshots with new timestamps.
                     # Without a boundary, only trust quota after the first owned response.
                     if fork and not start_ordinal and not exact:
                         continue
                     at = int(datetime.fromisoformat(event['timestamp'].replace('Z', '+00:00')).timestamp() * 1000)
+                    if before:
+                        paired_usage(before, data, at)
                     rate = data.get('rate_limits') or {}
                     plan = (rate.get('plan_type') or '').lower()
-                    if rate.get('limit_id') in (None, 'codex') and (not plan or not owner[2] or plan == owner[2]):
+                    if creator and rate.get('limit_id') in (None, 'codex'):
                         for window in (rate.get('primary'), rate.get('secondary')):
                             if not window:
                                 continue
@@ -184,7 +264,7 @@ def parse_session(path, owner, prices):
                                 reset, used = int(window['resets_at']) * 1000, float(window['used_percent'])
                                 if not (reset - minutes*60000 <= at < reset and 0 <= used <= 100):
                                     continue
-                                for key in ([minutes, (minutes, reset)] if plan and plan == owner[2] else [minutes]):
+                                for key in ([(plan, minutes), (plan, minutes, reset)] if plan else [(plan, minutes)]):
                                     if key not in limits or at >= limits[key][0]:
                                         limits[key] = (at, reset, used)
                     info = data.get('info') or {}
@@ -194,18 +274,21 @@ def parse_session(path, owner, prices):
                     if has_explicit or not last or (total is not None and total == previous):
                         continue
                     previous = total
-                    calls.append(usage_row(last, at, cwd, model, tier, prices))
+                    row = usage_row(last, at, cwd, model, tier, prices)
+                    if isinstance(thread, str) and thread and (total is None or type(total) is int):
+                        row['_snapshot'] = (thread, at, total, row['input'], row['cached'], row['output'])
+                    calls.append(row)
             except (ValueError, KeyError, AttributeError, TypeError, OverflowError):
                 gaps += 1
                 if cwd is None:
                     break
-    return exact if has_explicit else calls, limits, gaps, int(cwd is None)
+    return exact if has_explicit else calls, limits, gaps + int(cwd is None), creator
 
 
 def records(home, owner, prices, start):
-    calls, limits, live = [], {}, set()
-    seen = set()
-    gaps = unknown = 0
+    calls, owned, limits, live = [], [], {}, set()
+    seen, quota_seen = set(), set()
+    gaps = 0
     for folder in ('sessions', 'archived_sessions'):
         for path in (home / folder).rglob('rollout-*.jsonl*'):
             try:
@@ -219,30 +302,35 @@ def records(home, owner, prices, start):
                     gaps += 1
                     continue
                 live.add(path)
-                key = (owner, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
                 # Never cache a file that is still being written in this clock tick.
                 if path not in CACHE or CACHE[path][0] != key or time.time_ns() - stat.st_mtime_ns < 1_000_000_000:
-                    CACHE[path] = key, parse_session(path, owner, prices)
-                items, windows, missing, unattributed = CACHE[path][1]
+                    CACHE[path] = key, parse_session(path, prices)
+                items, windows, missing, creator = CACHE[path][1]
                 gaps += missing
-                unknown += unattributed
+                mine = owner is not None and creator == owner[:2]
                 for c in items:
                     if c['at'] < start:
                         continue
-                    response = c.get('_response')
-                    if response:
-                        if response in seen:
-                            continue
+                    response = c.get('_response') or c.get('_snapshot')
+                    if not response or response not in seen:
+                        calls.append(c)
                         seen.add(response)
-                    calls.append(c)
-                for minutes, snapshot in windows.items():
-                    if minutes not in limits or snapshot[0] > limits[minutes][0]:
-                        limits[minutes] = snapshot
+                    if mine and (not response or response not in quota_seen):
+                        owned.append(c)
+                        quota_seen.add(response)
+                if mine:
+                    for (plan, minutes, *cycle), snapshot in windows.items():
+                        if (plan and owner[2] and plan != owner[2]) or (cycle and not owner[2]):
+                            continue
+                        slot = (minutes, cycle[0]) if cycle else minutes
+                        if slot not in limits or snapshot[0] > limits[slot][0]:
+                            limits[slot] = snapshot
             except OSError:
                 gaps += 1
     for path in CACHE.keys() - live:
         del CACHE[path]
-    return sorted(calls, key=lambda c: c['at'], reverse=True), limits, gaps, unknown
+    return sorted(calls, key=lambda c: c['at'], reverse=True), limits, gaps, owned
 
 
 def charges(calls):
@@ -315,57 +403,142 @@ def fetch_limits(home, owner):
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 proc.kill()
-    if raw.get('accountId') != owner[0] or identity(home)[0] != owner:
+    if (raw.get('accountId') != owner[0] or raw.get('userId') not in (None, owner[1])
+            or identity(home)[0] != owner):
         raise ValueError('account mismatch')
     limits = (raw.get('rateLimitsByLimitId') or {}).get('codex') or raw['rateLimits']
-    if limits.get('limitId') not in ('codex', None):
+    if (limits.get('limitId') not in ('codex', None) or
+            (owner[2] and limits.get('planType') and limits['planType'].lower() != owner[2])):
         raise ValueError('wrong quota')
-    at = int(time.time() * 1000)
+    return online_windows(limits, int(time.time() * 1000))
+
+
+def online_windows(limits, at):
+    # A malformed second slot must never downgrade a dual read to weekly-only.
     results = {}
     for window in (limits.get('primary'), limits.get('secondary')):
-        if not window or window.get('windowDurationMins') not in (300, 10080):
+        if window is None:
             continue
-        used = float(window['usedPercent'])
-        reset = int(window.get('resetsAt') or 0) * 1000
-        if 0 <= used <= 100 and (reset > at or (not reset and used == 0)):
-            results[window['windowDurationMins']] = (at, reset, used)
+        if not isinstance(window, dict) or window.get('windowDurationMins') not in (300, 10080):
+            raise ValueError('invalid quota duration')
+        minutes = window['windowDurationMins']
+        if minutes in results:
+            raise ValueError('ambiguous quota')
+        used = window.get('usedPercent')
+        reset = window.get('resetsAt')
+        if reset is None and used == 0:
+            reset = 0
+        if (type(used) not in (float, int) or not 0 <= used <= 100 or type(reset) is not int
+                or not (at < reset*1000 <= at+minutes*60000 or (reset == 0 and used == 0))):
+            raise ValueError('invalid quota window')
+        results[minutes] = (at, reset*1000, used)
     if not results:
         raise ValueError('missing quota')
     return results
 
 
-def quota(calls, minutes, snapshot, now, online=False, max_age=300000):
+def verified_responses(calls, owned, owner, live, previous):
+    """Verify resumed responses without transferring any usage to another ledger."""
+    week_at, week, week_used = live[10080]
+    weekly = 300 not in live
+    at, short, short_used = live.get(300, (week_at, 0, 0))
+    if not owner[2] or at != week_at or not week or not week_used:
+        return {}
+    resets = {short} if short and short_used else set()
+    for pair in previous:
+        end = pair['short']*1000
+        if pair['week']*1000 == week and (end <= (short - 18000000 if short else at)
+                                         or (short and abs(end-short) <= 1000)):
+            resets.add(end)
+    if not weekly and not resets:
+        return {}
+    direct = {r.get('_response') for r in owned}
+    included, groups = {}, {}
+    for row in calls:
+        proof = row.get('_proof')
+        if (not proof or row['_response'] in direct or row['usd'] is None
+                or not week-7*DAY <= row['at'] <= at):
+            continue
+        stamp, plan, slots, claims, (file, turn, order) = proof
+        if weekly != (300 not in slots):
+            continue
+        end, used = slots.get(300, (0, 0))
+        until, pct = slots[10080]
+        if (stamp > at or plan != owner[2] or any(value != owner[i] for i, value in claims)
+                or pct > week_used or (short and abs(end-short) <= 1000 and used > short_used)):
+            continue
+        if weekly and not pct:
+            continue
+        exact = until == week and (weekly or end in resets)
+        if exact:
+            included[row['_response']] = (row, end, False)
+        groups.setdefault((file, turn), []).append(Candidate(order, row, stamp, end, until, used, pct, exact))
+    # A one-second countdown drift requires exact anchors in the same turn.
+    for group in groups.values():
+        left, chain = None, []
+        for item in sorted(group, key=lambda e: e.order):
+            if left is not None:
+                prev = chain[-1]
+                if (item.order != prev.order+1 or item.row['at'] < prev.stamp
+                        or abs(item.short-left.short) > 1000 or abs(item.week-left.week) > 1000
+                        or not 0 <= item.short_used-prev.short_used <= 1
+                        or not 0 <= item.week_used-prev.week_used <= 1):
+                    left = None
+                elif item.exact and item.short == left.short and item.week == left.week:
+                    for middle in chain[1:]:
+                        included[middle.row['_response']] = (middle.row, left.short, True)
+                else:
+                    chain.append(item)
+            if item.exact:
+                left, chain = item, [item]
+    return included
+
+
+def quota(calls, minutes, snapshot, now, online=False, max_age=300000, verified=None):
     at, reset, used = snapshot
     fresh = 0 <= now - at <= max_age and (reset > now or (not reset and used == 0))
     start = reset - minutes * 60000
-    summary = charges([c for c in calls if reset and start <= c['at'] <= at])
+    # The creator can sign back in after another account used the same file.
+    # Positive evidence for a different reset must not inflate their quota.
+    direct = [c for c in calls if reset and start <= c['at'] <= at and
+              (not c.get('_proof') or (minutes in c['_proof'].slots and
+                                       abs(c['_proof'].slots[minutes][0]-reset) <= 1000))]
+    extra = [(row, drift) for row, end, drift in (verified or {}).values()
+             if reset and start <= row['at'] <= at and (minutes == 10080 or abs(end-reset) <= 1000)]
+    summary = charges(direct + [row for row, _ in extra])
     spent = summary['usd']
     remaining = max(0, min(100, 100 - used))
     capacity = spent * 100 / used if fresh and 0 < used <= 100 and spent else None
     return dict(minutes=minutes, at=at, reset=reset, remaining=remaining, fresh=fresh,
                 online=online, spent=spent, used=used, capacity=capacity,
+                inferred=len(extra), inferredUsd=sum(row['usd'] for row, _ in extra),
+                drift=sum(drift for _, drift in extra), driftUsd=sum(row['usd'] for row, drift in extra if drift),
+                reviews=sum(c['model'] == 'codex-auto-review' and c['usd'] is None for c in direct),
                 left=capacity * remaining / 100 if capacity else None,
                 priced=summary['priced'], missing=summary['count'] - summary['priced'])
 
 
-def report(home, prices, folders, now, live=None, expected=None):
+def login(home):
     try:
-        owner, display = identity(home)
-    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-        CACHE.clear()
-        return {'error': '请在当前 WSL 中登录 Codex。此模式需要可识别的 ChatGPT 账户。'}
-    if expected and owner != expected:
-        return {'error': '账户已切换，请刷新以查看当前账户。'}
+        return identity(home)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
+        return None, None
+
+
+def report(home, prices, folders, now, live=None, expected=None, lookup=None):
+    owner, display = login(home)
+    if not owner or owner != expected:
+        live = None
     today = (now + ZONE) // DAY * DAY - ZONE
     start = today - 29 * DAY
-    calls, samples, gaps, unknown = records(home, owner, prices, start)
+    calls, samples, gaps, owned = records(home, owner, prices, start)
     calls = [c for c in calls if c['at'] <= now]
     limits = {m: s for m, s in samples.items() if isinstance(m, int) and s[0] <= now}
     prior = []
     cycles = [(m[0], s) for m, s in samples.items() if isinstance(m, tuple) and s[0] <= now
               and s[1] - m[0]*60000 >= start and s[2] > 0]
     for m, sample in sorted(cycles, key=lambda item: item[1][0], reverse=True)[:180]:
-        point = quota(calls, m, sample, sample[0])
+        point = quota(owned, m, sample, sample[0])
         if point['capacity']:
             prior.append(point)
     # Account-wide quota always uses all projects, including when viewing one folder.
@@ -378,7 +551,29 @@ def report(home, prices, folders, now, live=None, expected=None):
         if fresh or minutes not in limits or at >= limits[minutes][0]:
             limits[minutes] = snapshot
             online.add(minutes)
-    windows = [quota(calls, m, limits[m], now, m in online) for m in sorted(limits)]
+    scope = hashlib.sha256(json.dumps(['responses-v2', str(home), owner]).encode()).hexdigest() if owner and owner[2] else None
+    paired = bool(scope and online == {300, 10080} and limits[300][0] == limits[10080][0]
+                  and now-limits[300][0] <= 300000 and limits[10080][1] > now
+                  and (limits[300][1] > now or (not limits[300][1] and not limits[300][2])))
+    weekly = bool(scope and online == {10080} and set(live or {}) == {10080}
+                  and (300 not in limits or limits[300][1] <= now)
+                  and now-limits[10080][0] <= 300000 and limits[10080][1] > now)
+    if weekly:
+        limits.pop(300, None)
+    previous = lookup(scope) if paired and lookup else []
+    verified = verified_responses(calls, owned, owner, limits, previous) if paired or weekly else {}
+    current = [c for c in owned if not c.get('_proof') or not c['_proof'].plan or
+               (owner and (not owner[2] or c['_proof'].plan == owner[2]))]
+    windows = [dict(quota(current, m, limits[m], now, m in online, verified=verified), paired=paired, weeklyOnly=weekly)
+               for m in sorted(limits)]
+    if verified:
+        turns = {r['_turn'] for r, _, _ in verified.values()}
+        counted = set(verified) | {r.get('_response') for r in owned}
+        for w in windows:
+            skipped = [r for r in calls if r.get('_turn') in turns and r.get('_response') not in counted
+                       and r['usd'] is not None and w['reset']-w['minutes']*60000 <= r['at'] <= w['at']]
+            w['unverified'] = len(skipped)
+            w['pending'] = sum(1 for r in skipped if r.get('_proof') and r['_proof'].stamp > w['at'])
     grouped = {}
     for call in calls:
         grouped.setdefault((call['at'] + ZONE) // DAY, []).append(call)
@@ -392,13 +587,17 @@ def report(home, prices, folders, now, live=None, expected=None):
         start = today - n * DAY
         day = datetime.fromtimestamp((start + ZONE)/1000, timezone.utc).strftime('%m-%d')
         days.append(dict(day=day, tokens=sum(c['tokens'] for c in calls if start <= c['at'] < start + DAY)))
-    warning = '已排除 %d 个无法确认所属账户的会话。' % unknown if unknown else ''
-    # Never blend the old snapshot-based fork overcounts into corrected estimates.
-    scope = hashlib.sha256(json.dumps(['responses-v2', str(home), owner]).encode()).hexdigest() if owner[2] else None
-    return dict(available=True, source='wsl', account=display,
+    usage_scope = hashlib.sha256(str(home).encode()).hexdigest()
+    return dict(available=True, source='wsl', account=display, aggregate=True, usageScope=usage_scope,
                 historyScope=scope, prior=prior, daily=daily,
                 workspace=bool(folders), periods=periods, windows=windows, days=days, at=now,
-                last=calls[0]['at'] if calls else None, warning=warning, gaps=gaps)
+                last=calls[0]['at'] if calls else None, gaps=gaps)
+
+
+def previous_pairs(scope):
+    # Only numeric pairs for this exact account, plan, home and distribution.
+    print(json.dumps({'quotaScope': scope}), flush=True)
+    return json.loads(sys.stdin.buffer.readline())
 
 
 def main():
@@ -412,15 +611,13 @@ def main():
                 print(json.dumps({'error': 'WSL 计量需要独立的 Linux Codex 数据目录，请勿指向 Windows 挂载盘。'}), flush=True)
                 continue
             now = int(time.time() * 1000)
-            try:
-                owner = identity(home)[0]
-            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-                owner = None
+            owner = login(home)[0]
             changed = owner != previous_owner
             if changed:
                 previous_owner, live, failed = owner, {}, False
             interval = request.get('quotaSeconds', 0)
-            result = report(home, prices, request['folders'], now, live, owner)
+            lookup = previous_pairs if request.get('history') else None
+            result = report(home, prices, request['folders'], now, live, owner, lookup)
             due = interval and (changed or request.get("scheduled"))
             if owner and result.get('available') and (request.get('forceQuota') or due):
                 # Render local totals immediately while Codex checks the account.
@@ -431,7 +628,7 @@ def main():
                 except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError,
                         IndexError, OverflowError, subprocess.SubprocessError):
                     failed = True
-                result = report(home, prices, request['folders'], int(time.time()*1000), live, owner)
+                result = report(home, prices, request['folders'], int(time.time()*1000), live, owner, lookup)
             result['quotaFailed'] = failed
             result['quotaSeconds'] = interval
         except OSError:

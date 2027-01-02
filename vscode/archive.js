@@ -58,7 +58,7 @@ async function readArchive(root,file,owner){
         if(typeof header.payload[k]==='string')meta[k]=header.payload[k];
     }
     const rows=[Buffer.from(JSON.stringify({type:'session_meta',payload:meta})+'\n')];
-    if(owner && (meta.creator_account_id!==owner.accountId || meta.creator_user_id!==owner.userId)){
+    if(owner && !owner.aggregate && (meta.creator_account_id!==owner.accountId || meta.creator_user_id!==owner.userId)){
         if(!meta.creator_account_id || !meta.creator_user_id || !owner.plan || !meta.session_id ||
             typeof meta.id!=='string' || !owner.threads.has(createHash('sha256').update(meta.id).digest('hex')))
             return rows[0];

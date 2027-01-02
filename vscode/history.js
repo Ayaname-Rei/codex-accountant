@@ -1,5 +1,6 @@
 'use strict';
 const {createHash}=require('node:crypto');
+const path=require('node:path');
 const DAY=86400000, AGE=30*DAY, FRESH=300000;
 const durations=[300,10080], SHORT=300*60000;
 
@@ -14,6 +15,20 @@ function keyFor(account,distro,scope){
         parts=['windows',account.index,account.bin,account.accountId,account.userId,account.plan];
     }
     return (distro?'meter.v2.':'meter.v4.')+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+// The local meter follows the directory, even across login, plan and CLI changes.
+// It never stores percentages or any other one-account quota evidence.
+function usageKey(account,distro,scope){
+    let parts;
+    if(distro){
+        if(!/^[a-f0-9]{64}$/.test(scope || ''))return null;
+        parts=['wsl',distro.toLowerCase(),scope];
+    }else{
+        if(!account?.index)return null;
+        parts=['vscode',path.win32.normalize(account.index).replace(/\\$/,'').toLowerCase()];
+    }
+    return 'usage.v1.'+createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 // Keep editor history and the original turn proofs. Old Windows quota samples
@@ -31,10 +46,11 @@ function retained(rows,now=Date.now()){
     return Array.isArray(rows)?rows.filter(r=>typeof r?.ref==='string' && /^[a-f0-9]{128}$/.test(r.ref) &&
         Number.isSafeInteger(r.at) && r.at<=now && r.at>=now-AGE):[];
 }
-function turnsFor(store,account,found){
+function turnsFor(store,account,found,aggregate=false){
     const key=keyFor(account);
     const prior=retained(saved(store,key)?.turns);
-    return [...new Set([...found,...prior.map(r=>r.ref)])].slice(0,8192);
+    const shared=aggregate?retained(saved(store,usageKey(account))?.turns):[];
+    return [...new Set([...found,...shared.map(r=>r.ref),...prior.map(r=>r.ref)])].slice(0,8192);
 }
 
 // Keep exact pairs from online reads. An idle 5h countdown can move on
@@ -115,10 +131,15 @@ function apiChecks(old,now){
     }
     return checks.sort((a,b)=>b.at-a.at).slice(0,96);
 }
-function windowsQuota(store,account){
+function wslPairs(store,distro,scope){
+    const key=keyFor(null,distro,scope);
+    return pairs(saved(store,key)?.pairs).filter(p=>!p.idle);
+}
+
+function windowsQuota(store,account,aggregate=false){
     const quota=account.quota;
     const old=saved(store,keyFor(account));
-    const checks=apiChecks(old,Date.now());
+    const checks=aggregate?[]:apiChecks(old,Date.now());
     if(!quota)return checks.length?{apiChecks:checks}:quota;
     const previous=pairs(old?.pairs).map(({short,week})=>({short,week}));
     // A v4 book may have lost its pairs while idle. Ask the bridge to
@@ -152,6 +173,7 @@ function point(row,now){
         restored<=priced-(included?inferred:0) && Number.isFinite(restoredUsd) && restoredUsd>0 &&
         restoredUsd+(included?inferredUsd:0)<=spent+1e-8;
     return {minutes,reset,at,remaining,spent:valid?spent:null,priced:valid?priced:0,
+        ...(minutes===10080 && row.weeklyOnly===true?{weeklyOnly:true}:{}),
         ...(row.verified===true?{verified:true}:{}),
         ...(row.incomplete===true?{incomplete:true}:{}),
         ...(included?{inferred,inferredUsd}:{}),
@@ -249,7 +271,8 @@ function restoreClosed(week,raw,old,now){
 function calculate(result,old={},now=Date.now()){
     const byCycle=[];
     const windowsAccount=result.source==='vscode';
-    const verified=s=>windowsAccount && !!(s?.verified || s?.inferred || s?.restored);
+    const quotaAccount=windowsAccount || result.source==='wsl';
+    const verified=s=>quotaAccount && !!(s?.verified || s?.inferred || s?.restored);
     function remember(raw){
         const s=point(raw,now);
         if(!s?.spent || s.incomplete || s.remaining>=100 || !Number.isFinite(capacity(s)))return;
@@ -267,12 +290,12 @@ function calculate(result,old={},now=Date.now()){
         const live=point(raw,now);
         if(windowsAccount)restoreClosed(live,raw,old,now);
         const cache=point(old?.last?.[minutes],now);
-        const authenticated=windowsAccount && raw?.online && raw.fresh && live && now-live.at<=FRESH;
+        const authenticated=quotaAccount && raw?.online && raw.fresh && live && now-live.at<=FRESH;
         const same=s=>s && live && s.minutes===minutes && Math.abs(s.reset-live.reset)<=1000;
         // A missing slot prevents cross-owner reconciliation. Keep the fresh
         // percentage, but never extrapolate a creator-only subtotal as full usage.
         if(authenticated)live.verified=true;
-        if(windowsAccount && live && (raw.unavailable || (raw.paired===false &&
+        if(quotaAccount && live && (raw.unavailable || (raw.paired===false && !(authenticated && live.weeklyOnly) &&
             [cache,...byCycle].some(s=>same(s) && (s.inferred || s.restored || s.incomplete)))))live.incomplete=true;
         const recentOnline=verified(cache) && same(cache) && now-cache.at<=FRESH && cache.reset>now;
         const sameRead=verified(cache) && same(cache) && cache.at===live.at && cache.remaining===live.remaining;
@@ -299,6 +322,10 @@ function calculate(result,old={},now=Date.now()){
         if(previous)windows.push(estimate(previous,cycles,now,true));
     }
     windows.sort((a,b)=>a.minutes-b.minutes);
+    return {windows,book:{cycles,last,days:dailyRows(result,old,now)}};
+}
+
+function dailyRows(result,old,now){
     const days=new Map();
     const today=Math.floor(((result.at ?? now)+28800000)/DAY);
     for(const rows of [old?.days,result.daily]){
@@ -317,7 +344,7 @@ function calculate(result,old={},now=Date.now()){
             days.set(day,{day,tokens,count,priced,usd});
         }
     }
-    return {windows,book:{cycles,last,days:[...days.values()].sort((a,b)=>b.day-a.day)}};
+    return [...days.values()].sort((a,b)=>b.day-a.day);
 }
 
 // Closed daily rows contain direct usage only, without workspace, model or
@@ -358,10 +385,27 @@ function includeLedgerDays(result,days){
 
 function enrich(result,store,account,distro,onFailure){
     const key=keyFor(account,distro,result.historyScope);
+    const aggregate=result.aggregate===true;
+    const usage=aggregate?usageKey(account,distro,result.usageScope):key;
     delete result.historyScope;
+    delete result.usageScope;
+    if(aggregate)delete result.apiPeriods;
     if(key || account || result.source==='wsl'){
         const old=saved(store,key);
-        const {windows,book}=calculate(result,old);
+        const source=aggregate?saved(store,usage):old;
+        const {windows,book}=calculate(aggregate?{...result,daily:undefined}:result,old);
+        const ledger=aggregate?{days:dailyRows(result,source,Date.now())}:book;
+        // Preserve pre-upgrade per-account ledgers. Never import or sum them:
+        // multiple partitions can contain the very same response.
+        if(aggregate && old?.days)book.days=old.days;
+        if(distro && key){
+            const [short,week]=windows;
+            const current=short?.minutes===300 && week?.minutes===10080 && short.at===week.at &&
+                windows.every(w=>w.fresh && w.online && w.reset && !w.incomplete) &&
+                result.windows.every(w=>w.paired===true) && short.remaining<100?
+                [{short:short.reset/1000,week:week.reset/1000}]:[];
+            book.pairs=pairs([...pairs(old?.pairs),...current]);
+        }
         if(account && !distro){
             const observed=windows.filter(w=>w.online && w.fresh && w.reset>0);
             const pair=observed.length===2 && observed[0].at===observed[1].at?
@@ -374,20 +418,23 @@ function enrich(result,store,account,distro,onFailure){
             if(active)reads.push({...pair[0],at:observed[0].at,shortUsed:100-observed[0].remaining,weekUsed:100-observed[1].remaining});
             book.apiReads=apiReads(reads,now);
             const refs=new Map();
-            for(const r of [...retained(old?.turns),...retained(result.matchedTurns)])
+            for(const r of [...retained(source?.turns),...retained(result.matchedTurns)])
                 refs.set(r.ref,Math.max(refs.get(r.ref)||0,r.at));
-            book.turns=[...refs].map(([ref,at])=>({ref,at})).sort((a,b)=>b.at-a.at).slice(0,8192);
+            ledger.turns=[...refs].map(([ref,at])=>({ref,at})).sort((a,b)=>b.at-a.at).slice(0,8192);
+            if(aggregate && old?.turns)book.turns=retained(old.turns);
         }
         result.windows=windows;
-        result.ledger=book.days;
-        // Use only this exact account partition, never a migration fallback.
-        if(key && store.get(key))includeLedgerDays(result,book.days);
-        if(key && !result.updating && JSON.stringify(old)!==JSON.stringify(book)){
-            store.update(key,book).catch(()=>{result.storageFailed=true;onFailure?.();});
+        result.ledger=ledger.days;
+        if(usage && store.get(usage))includeLedgerDays(result,ledger.days);
+        function save(id,before,after){
+            if(id && !result.updating && JSON.stringify(before)!==JSON.stringify(after))
+                store.update(id,after).catch(()=>{result.storageFailed=true;onFailure?.();});
         }
+        if(aggregate)save(usage,source,ledger);
+        save(key,old,book);
     }
     delete result.prior;
     delete result.matchedTurns;
     delete result.daily;
 }
-module.exports={enrich,calculate,keyFor,turnsFor,windowsQuota};
+module.exports={enrich,calculate,keyFor,usageKey,turnsFor,windowsQuota,wslPairs};

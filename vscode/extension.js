@@ -80,7 +80,7 @@ function activate(ctx) {
             bar.tooltip=state.error || (restricted()?'未找到 Windows 桌面账本':'点击选择 Codex 数据来源');
         } else {
             const d=state.periods[0];
-            const scope=state.workspace?'工作区':wsl()?'WSL 当前账户':accountMode()?'VS Code 当前账户':'本机';
+            const scope=(state.workspace?'当前工作区':wsl()?'WSL':accountMode()?'VS Code':'本机')+(automatic()?' · 全部账户':'');
             const limits=state.windows.filter(w=>w.fresh);
             const quota=limits.map(w=>label(w.minutes)+' '+Number(w.remaining.toFixed(1))+'%'+
                 (mode==='quota' && w.left!=null?' ≈'+usd(w.left)+(w.historyCount?'*':''):'')).join(' · ');
@@ -90,10 +90,11 @@ function activate(ctx) {
             const text=mode==='quota'?(quota || references.map(w=>label(w.minutes)+' 历史总额≈'+usd(w.capacity)).join(' · ') || '额度待更新'):mode==='cost'?cost:
                 [compact(d.tokens)+' tok',cost,quota].filter(Boolean).join(' · ');
             bar.text='$(pulse) Codex '+text;
-            bar.tooltip=[...(wsl()?['WSL · '+state.distro+' · '+state.account]:accountMode()?['VS Code · '+state.account]:[]),scope+'今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
+            bar.tooltip=[...(wsl()?['WSL · '+state.distro]:[]),scope+' · 今日  ·  '+d.tokens.toLocaleString('en-US')+' Token  ·  '+cost,
                 (api?'明细请求 ':'请求 ')+d.count+' 次，已计价 '+d.priced+' 次',
                 ...(api?['含续聊推断 '+api.inferred+' 次，约 '+usd(api.inferredUsd)+
                     (api.cached?'（上次在线核对）':'')+'，不计入明细和历史账本']:[]),
+                ...(automatic()?[state.account?'额度账户 · '+state.account:'无法确认登录账户，暂停额度估算']:[]),
                 ...limits.map(w=>label(w.minutes)+' 剩余 '+Number(w.remaining.toFixed(1))+'%  ·  '+
                     (w.capacity==null?'等待有效用量':'API 剩余约 '+usd(w.left)+' / 总额约 '+usd(w.capacity))+
                     (w.label?' · '+w.label+(w.historyCount?'（* 含 '+w.historyCount+' 个历史周期）':''):'')+
@@ -151,16 +152,18 @@ function activate(ctx) {
                 const turns=await readTurns(ctx.logUri);
                 if(current.signal.aborted)return;
                 account=next;
-                request.turns=history.turnsFor(ctx.globalState,next,turns);
-                Object.assign(request,{index:next.index,accountId:next.accountId,userId:next.userId,plan:next.plan,
-                    quota:history.windowsQuota(ctx.globalState,next)});
+                request.aggregate=true;
+                request.index=next.index;
+                request.turns=history.turnsFor(ctx.globalState,next,turns,true);
+                if(next.accountId)Object.assign(request,{accountId:next.accountId,userId:next.userId,plan:next.plan,
+                    quota:history.windowsQuota(ctx.globalState,next,true)});
             } catch(e) {
                 if(current.signal.aborted)return;
                 return fail(e instanceof windows.AccountError?e.message:'无法查询 VS Code 账户，请确认官方 Codex 扩展可用并重试。');
             }
         }
         archiveRoot=!distro && !restricted() && archive.available && request.index;
-        archiveOwner=archiveRoot && accountMode()?{accountId:request.accountId,userId:request.userId,plan:request.plan,
+        archiveOwner=archiveRoot && accountMode()?{aggregate:true,accountId:request.accountId,userId:request.userId,plan:request.plan,
             threads:new Set(request.turns.map(ref=>ref.slice(0,64)))}:null;
         if(archiveRoot)request.archives=true;
         if(!child){
@@ -186,6 +189,11 @@ function activate(ctx) {
                         return;
                     }
                     if(distro && wslDistro()!==distro)return reset();
+                    if(distro && typeof result.quotaScope==='string'){
+                        const previous=restricted()?[]:history.wslPairs(ctx.globalState,distro,result.quotaScope);
+                        proc.stdin.write(JSON.stringify(previous)+'\n');
+                        return;
+                    }
                     if(result.available && result.source!==(distro?'wsl':selection))
                         return fail('计量来源已改变，请重新加载窗口。');
                     if(distro)result.distro=distro;
@@ -197,14 +205,14 @@ function activate(ctx) {
                     if(result.error)return fail(wsl()?result.error:'无法读取计量文件。请检查数据目录、读取权限，或稍后重试。');
                     reads++;
                     state=result;
-                    if(accountMode())Object.assign(state,{account:(account.custom?'自定义 Codex · ':'')+account.display,
+                    if(accountMode())Object.assign(state,{account:account.display?(account.custom?'自定义 Codex · ':'')+account.display:null,
                         quotaFailed:account.failed,quotaSeconds:quotaSeconds()});
                     draw();
                     if(queued){const next=queued;queued=null;refresh(next);}
                 } catch { fail('计量程序返回的数据格式异常，请重新加载扩展。'); }
             });
         }
-        if(wsl())Object.assign(request,{quotaSeconds:quotaSeconds(),forceQuota:mode==='manual',scheduled:mode==='scheduled'});
+        if(wsl())Object.assign(request,{history:true,quotaSeconds:quotaSeconds(),forceQuota:mode==='manual',scheduled:mode==='scheduled'});
         child.stdin.write(JSON.stringify(request)+'\n');
     }
     function configure() {
@@ -222,10 +230,10 @@ function activate(ctx) {
     }
     async function source() {
         if(wsl())return vscode.window.showInformationMessage(restricted()?'受限窗口已暂停读取 WSL 数据。':
-            '此窗口自动读取 WSL（'+(state.distro || wslDistro() || '未知')+'）中 Codex 当前账户的会话。额度由该发行版的 Codex 查询，切换账户后点击刷新即可。');
+            '此窗口累计 WSL（'+(state.distro || wslDistro() || '未知')+'）当前数据目录内全部账户的 Codex 用量。仅额度随登录账户切换。');
         if(restricted())return vscode.window.showInformationMessage('请在受信任窗口中切换数据来源。');
         const pick=await vscode.window.showQuickPick([
-            {label:'VS Code 当前账户（默认）',description:'明细限 VS Code，额度按 Windows 本机可核对的账户用量估算',key:'vscode'},
+            {label:'VS Code 全部账户（默认）',description:'累计 Windows 的 VS Code 请求，仅额度按当前登录账户估算',key:'vscode'},
             {label:'桌面账本',description:'桌面应用的本机合计与额度快照，不区分账户',key:'desktop'},
             {label:'直接读取 Codex 计量',description:'指定本机目录，不区分账户和客户端',key:'direct'}
         ],{title:'选择数据来源 · 各来源独立统计'});
@@ -252,7 +260,7 @@ function activate(ctx) {
         if(restricted())return vscode.window.showInformationMessage('请在受信任窗口中切换统计范围。');
         if(!automatic() && selection==='desktop')return vscode.window.showInformationMessage('桌面账本显示本机合计。切换数据来源后可按工作区筛选。','选择来源')
             .then(action=>action && source());
-        const opts=[{label:wsl()?'WSL 当前账户全部':accountMode()?'VS Code 当前账户全部':'本机全部',filter:false}];
+        const opts=[{label:wsl()?'WSL 全部账户':accountMode()?'VS Code 全部账户':'本机全部',filter:false}];
         if(folders().length)opts.push({label:'当前工作区',description:'按工作区根目录精确匹配，额度保持全局',filter:true});
         const pick=await vscode.window.showQuickPick(opts,{title:'统计范围'});
         if(!pick)return;

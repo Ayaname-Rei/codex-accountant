@@ -53,7 +53,7 @@ footer{margin-top:20px;line-height:1.8}#message{margin-top:13px}
 <p id="apiNote" class="muted" hidden></p>
 <p id="ledgerNote" class="muted" hidden></p>
 <section class="card"><div class="row"><h2 id="chartTitle">Token 用量</h2><span class="muted" id="total"></span></div><div id="bars"></div></section>
-<div class="row" id="quotaInfo"><h2>当前账户额度 · 不随统计周期切换</h2><small id="poll"></small></div>
+<div class="row" id="quotaInfo"><h2 id="quotaTitle">当前账户额度 · 不随统计周期切换</h2><small id="poll"></small></div>
 <div class="grid" id="limits"></div>
 <details id="history" hidden><summary>本地计量历史 · 全部工作区 · 近 30 天</summary><div id="ledger" class="table"></div></details>
 <section><h2>模型用量</h2><div id="models" class="table"></div></section>
@@ -112,14 +112,16 @@ function quota(w){
   box.append(row(el('span','已用 '+used+'% · 已计价 '+w.priced+'/'+(w.priced+w.missing)+' 次'+coverage,'muted'),
                  el('span',w.reset?date(w.reset)+' 重置':'等待首次使用','muted')));
   const hints=[];
-  if(w.inferred)hints.push('本期含 '+w.inferred+' 次续聊推断，约 '+usd(w.inferredUsd)+'，不计入请求明细');
+  if(w.weeklyOnly)hints.push('本次只返回周额度。续聊费用按同套餐、周重置时间和逐笔用量核对，归属为推断');
+  if(w.inferred)hints.push('本期含 '+w.inferred+' 次续聊推断，约 '+usd(w.inferredUsd)+
+      (data.aggregate?'，仅用于当前账户额度核对，跨账户累计不会重复加算':'，不计入请求明细'));
   if(w.drift)hints.push('其中 '+w.drift+' 次重置时间偏差 1 秒，经同轮前后响应核对，约 '+usd(w.driftUsd));
   if(w.carried)hints.push('其中 '+w.carried+' 次来自本周已核对的 5 小时汇总，约 '+usd(w.carriedUsd));
   if(w.restored)hints.push('原始明细缺失，已从本周结束的 5 小时周期补回 '+w.restored+' 次已核对费用，约 '+usd(w.restoredUsd));
   const excluded=(w.unverified||0)-(w.pending||0);
   if(excluded>0)hints.push('同一续聊轮次另有 '+excluded+' 次响应未通过用量或周期核对，未计入估算');
   if(w.pending)hints.push(w.pending+' 次用量快照晚于额度采样，待下次在线查询核对');
-  if(w.incomplete)hints.push('本次未能完整核对用量和两个在线周期，暂停用本期金额推算总额');
+  if(w.incomplete)hints.push('本次未能完整核对用量和在线额度周期，暂停用本期金额推算总额');
   if(w.capacity==null && !w.incomplete)hints.push(pct===100?'等待额度百分比变化':'缺少同期已计价费用');
   else if(w.historyCount)hints.push('总额和剩余参考历史周期，本期费用仅统计本地记录');
   else if(used<5)hints.push('消耗较少，百分比取整对估算影响较大');
@@ -140,8 +142,9 @@ function render(){
  document.querySelector('main').hidden=!!empty;
  $('source').hidden=$('scope').hidden=!!d.restricted;
  const ide=d.source==='vscode';
- const api=ide && d.apiPeriods?.[range];
- const origin=d.wsl?['WSL',d.distro,d.account].filter(Boolean).join(' · '):ide?'VS Code · '+d.account:
+ const api=ide && !d.aggregate && d.apiPeriods?.[range];
+ const origin=d.aggregate?(d.wsl?'WSL · '+d.distro:'Windows · VS Code')+' · 全部账户累计':
+   d.wsl?['WSL',d.distro,d.account].filter(Boolean).join(' · '):ide?'VS Code · '+d.account:
    d.source==='direct'?'本机目录 · 全部账户':'桌面账本 · 全部账户';
  $('meta').textContent=(d.restricted?'受限模式 · ':'')+(empty?'等待数据':origin+' · 最近请求 '+date(d.last)+' · 读取 '+date(d.at).slice(-5));
  const message=d.loading?'正在读取本机计量…':d.error||(!d.available?(d.restricted?'未找到 Windows 桌面账本。':'未找到桌面账本。点击“数据来源”选择本机 Codex 数据目录。'):
@@ -150,18 +153,20 @@ function render(){
  $('message').textContent=message;
  $('message').className=message?'warn':'';
  if(empty)return;
- $('range').textContent=(d.workspace?'当前工作区':d.wsl?'WSL 当前账户全部':ide?'VS Code 当前账户全部':'本机全部')+
+ $('range').textContent=(d.aggregate?(d.workspace?'当前工作区':'全部工作区')+' · 全部账户':d.workspace?'当前工作区':d.wsl?'WSL 当前账户全部':ide?'VS Code 当前账户全部':'本机全部')+
    (ide && d.periods[range].recovered?' · 含跨端续聊 '+d.periods[range].recovered+' 次':'');
+ $('quotaTitle').textContent=d.aggregate?'当前账户额度'+(d.account?' · '+d.account:''):'当前账户额度 · 不随统计周期切换';
  $('poll').textContent=d.account?(d.updating?'正在查询 Codex 额度…':d.quotaFailed?'在线查询失败，仅显示可核实的记录':
-   d.quotaSeconds?'每 '+d.quotaSeconds/60+' 分钟查询 · 点击刷新可立即更新':'手动查询'):'本机计量';
- $('notes').textContent=d.account?'额度比例属于整个账户。当期估算按'+(ide?'Windows 本机各客户端可核对的同期费用':'本发行版当前账户全部工作区的同期已计价费用')+'除以已用比例计算。'+(ide?'续聊推断核对 VS Code 轮次、逐次用量及两个在线重置时间。偏差 1 秒时还须同轮前后精确匹配，且两个已用比例连续。推断只用于 API 估值和额度估算。':'')+'当期样本不足时参考同一套餐的历史周期中位数。其他设备的消耗、缺价和百分比取整都会影响金额。两个周期不可相加。统计时间为 UTC+08。':localNotes;
+   d.quotaSeconds?'每 '+d.quotaSeconds/60+' 分钟查询 · 点击刷新可立即更新':'手动查询'):d.aggregate?'额度暂停':'本机计量';
+ $('notes').textContent=d.aggregate?'用量按'+(ide?'Windows 本地 VS Code 请求':'当前 WSL 发行版的 Codex 数据目录')+'跨账户去重累计。5 小时和每周额度只使用当前账户可核实的费用，两个周期不可相加。API 估值按内置单价折算，缺价请求只计次数和 Token。统计日按 UTC+08 划分。':
+   d.account?'额度比例属于整个账户。当期估算按'+(ide?'Windows 本机各客户端可核对的同期费用':'本发行版当前账户全部工作区的同期已计价费用')+'除以已用比例计算。'+(ide?'续聊推断核对 VS Code 轮次、逐次用量及两个在线重置时间。偏差 1 秒时还须同轮前后精确匹配，且两个已用比例连续。推断只用于 API 估值和额度估算。':'')+'当期样本不足时参考同一套餐的历史周期中位数。其他设备的消耗、缺价和百分比取整都会影响金额。两个周期不可相加。统计时间为 UTC+08。':localNotes;
  $('history').hidden=!d.ledger?.length;
  table('ledger',['日期','Token','已计价 / 请求',ide?'明细 API 估值':'API 估值'],(d.ledger||[]).map(r=>[
     new Date(r.day*86400000).toISOString().slice(0,10),num(r.tokens),r.priced+' / '+r.count,usd(r.usd)]));
  const v=d.periods[range];
  tabs.forEach((t,i)=>t.setAttribute('aria-pressed',String(i===range)));
  const hist=v.history;
- const weekCost=(ide?d.apiPeriods?.[1]?.usd:null)??d.periods[1].usd;
+ const weekCost=(ide && !d.aggregate?d.apiPeriods?.[1]?.usd:null)??d.periods[1].usd;
  const cost=api?api.usd:v.usd;
  const same=range===2 && cost!=null && weekCost!=null && usd(cost)===usd(weekCost);
  $('rangeNote').hidden=!same;
@@ -175,7 +180,7 @@ function render(){
  $('apiNote').textContent=(api?(details+'。'+(carried?carried+'，仅计全部工作区内完整落入本期的已核对时段。':'')+
    (api.cached?'使用上次记录，':'')+'最近核对 '+date(api.at)+'。缺价或无法核实的部分未计入。Token、请求数、模型、明细与每日账本保持原归属。'):'')+reviews;
  $('ledgerNote').hidden=!hist;
- $('ledgerNote').textContent=hist?'原始明细缺失，已按本账户日账本补入 '+hist.days+' 天，共 '+num(hist.count)+' 次请求、'+num(hist.tokens)+' Token，'+
+ $('ledgerNote').textContent=hist?'原始明细缺失，已按'+(d.aggregate?'本来源':'本账户')+'日账本补入 '+hist.days+' 天，共 '+num(hist.count)+' 次请求、'+num(hist.tokens)+' Token，'+
    (hist.priced?'其中 '+num(hist.priced)+' 次已计价，合计 '+usd(hist.usd):'无已计价请求')+'。图中已标注。输入、输出、缓存、模型和最近请求仅含可读明细。':'';
  const cards=[['Token 总量',compact(v.tokens),num(v.tokens)+' Token'],[names[range]+' API 估值',usd(cost),
    api?.inferred?'含续聊推断 '+num(api.inferred)+' 次 · '+usd(api.inferredUsd):carried?'含已核对的历史汇总':'已计价 '+v.priced+'/'+v.count+' 次'],
@@ -184,7 +189,7 @@ function render(){
   const card=el('div');card.append(el('span',label,'muted'),el('div',n,'big'),el('small',sub));return card;
  }));
  $('limits').replaceChildren(...d.windows.map(quota));
- if(!d.windows.length)$('limits').append(el('p',d.account?'暂无额度记录，请点击刷新查询。':d.source==='direct'?'暂无额度事件，等待 Codex 返回 5h 或周用量。':'暂无额度快照，请在桌面版刷新额度。','muted'));
+ if(!d.windows.length)$('limits').append(el('p',d.account?'暂无额度记录，请点击刷新查询。':d.aggregate?'无法核实当前登录账户。本地用量仍会累计，登录后刷新可查看额度。':d.source==='direct'?'暂无额度事件，等待 Codex 返回 5h 或周用量。':'暂无额度快照，请在桌面版刷新额度。','muted'));
  const days=d.days.slice(-ranges[range]);
  const max=Math.max(1,...days.map(a=>a.tokens));
  $('chartTitle').textContent=names[range]+' Token · '+days[0].day+(range?' 至 '+days[days.length-1].day:'');

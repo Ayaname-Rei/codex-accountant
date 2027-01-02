@@ -1,7 +1,7 @@
 {
   "name": "codex-accountant",
   "displayName": "Codex 用量监控 · Codex Accountant",
-  "version": "0.4.11",
+  "version": "0.4.14",
   "description": "在状态栏查看 Codex Token、API 估值与剩余额度，按工作区分析本机用量。",
   "publisher": "ayaname-rei",
   "license": "MIT",
@@ -101,7 +101,7 @@
             "每 4 分钟"
           ],
           "scope": "application",
-          "description": "Windows VS Code 和 WSL 当前账户模式通过 Codex 在线查询额度的间隔（秒）。设为 0 时仍会读取本地记录。"
+          "description": "Windows VS Code 和 WSL 通过 Codex 查询当前登录账户额度的间隔（秒）。设为 0 时仍会累计本来源全部账户的用量。"
         }
       }
     }
